@@ -1,18 +1,35 @@
 name: iOS build
 
 # 在 GitHub 的 macOS runner 上编译出未签名 IPA。
-# 触发：Actions → iOS build → Run workflow → 跑完下载 Artifacts。
 #
-# 注意：这个仓库的根目录就是工程目录（project.yml 在根），
-# 所有步骤都不要再 cd 到子目录。
+# ── 关于 runner 标签，务必别改 ──
+# 只能用 macos-13 / macos-14 / macos-15 这三个标准标签。
+# 形如 macos-14-arm64-us-xl、macos-14-large、macos-14-xlarge 的是
+# GitHub「larger runner」配置名，要 Team/Enterprise 计划外加付费才有，
+# 个人账号引用它会直接报：
+#   The configuration 'macos-14-arm64-us-xl' is not supported
+# 这种错误发生在 job 调度阶段，所有步骤一个都不会跑。
+#
+# 私有仓库跑 macOS 按 10 倍扣分钟：一次约 5 分钟 → 实际扣 50 分钟。
 
 on:
   push:
     branches: ["**"]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner 标签（默认 macos-14，只在手动触发时可选）"
+        required: false
+        default: "macos-14"
+        type: choice
+        options:
+          - macos-14
+          - macos-15
+          - macos-13
 
 jobs:
   build:
+    # push 触发时 inputs 为空，自动回退到 macos-14
     runs-on: ${{ inputs.runner || 'macos-14' }}
     timeout-minutes: 30
 
@@ -22,9 +39,15 @@ jobs:
       - name: 环境自检
         run: |
           set -e
-          echo "Xcode:"; xcodebuild -version
-          echo "可用 SDK:"; xcodebuild -showsdks | grep -i iphoneos || true
-          echo "工程定义:"; ls -la project.yml
+          echo "runner 标签: ${{ runner.os }} / ${{ runner.arch }}"
+          echo "实际架构: $(uname -m)"
+          sw_vers
+          echo "--- Xcode ---"
+          xcodebuild -version
+          echo "--- 可用 SDK ---"
+          xcodebuild -showsdks | grep -i iphoneos || true
+          echo "--- 工程定义 ---"
+          ls -la project.yml
 
       - name: 安装 xcodegen
         run: brew install xcodegen

@@ -1,0 +1,94 @@
+name: iOS build
+
+# 在 GitHub 的 macOS runner 上编译出未签名 IPA。
+# 触发：Actions → iOS build → Run workflow → 跑完下载 Artifacts。
+#
+# 注意：这个仓库的根目录就是工程目录（project.yml 在根），
+# 所有步骤都不要再 cd 到子目录。
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境自检
+        run: |
+          set -e
+          echo "Xcode:"; xcodebuild -version
+          echo "可用 SDK:"; xcodebuild -showsdks | grep -i iphoneos || true
+          echo "工程定义:"; ls -la project.yml
+
+      - name: 安装 xcodegen
+        run: brew install xcodegen
+
+      - name: 检查运行时
+        run: |
+          set -e
+          test -s HongGuo/Resources/jsc/runtime.js \
+            || (echo "::error::缺少 runtime.js，先在本地执行 node tools/build-runtime.mjs" && exit 1)
+          du -h HongGuo/Resources/jsc/runtime.js
+
+      - name: 生成 Xcode 工程
+        run: |
+          set -e
+          xcodegen generate
+          ls -la
+          echo "--- scheme ---"
+          xcodebuild -list -project HongGuo.xcodeproj
+
+      - name: 编译（不签名）
+        run: |
+          set -e
+          xcodebuild \
+            -project HongGuo.xcodeproj \
+            -scheme HongGuo \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            | tee build.log
+          echo "--- 编译结束 ---"
+          tail -n 5 build.log
+
+      - name: 打未签名 IPA
+        run: |
+          set -e
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          if [ -z "$APP" ]; then
+            echo "::error::没有找到 .app 产物"
+            exit 1
+          fi
+          echo "产物: $APP"
+          echo "--- 包内是否含 runtime.js ---"
+          find "$APP" -name "runtime.js" -exec du -h {} \;
+          rm -rf Payload hongguo-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qr hongguo-unsigned.ipa Payload
+          ls -lh hongguo-unsigned.ipa
+          echo "IPA_SIZE=$(du -h hongguo-unsigned.ipa | cut -f1)" >> "$GITHUB_ENV"
+
+      - name: 编译日志（失败时也上传）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: hongguo-unsigned-ipa
+          path: hongguo-unsigned.ipa
+          if-no-files-found: error

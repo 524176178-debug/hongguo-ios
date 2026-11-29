@@ -306,7 +306,12 @@ final class AppStore: ObservableObject {
         do {
             episodes = try await Upstream.shared.episodes(seriesId: drama.id)
             if let first = episodes.first {
-                prefetch(first, delay: 1.0)
+                // 预热的是流式会话（只取 512KB 头部），不是整集文件
+                let vid = first.id
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    _ = await makeStreamSession(vid: vid)
+                }
             }
         } catch {
             message = error.localizedDescription
@@ -611,19 +616,9 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// 为第 index 条准备文件；不阻塞，结果进 feedPrepared
+    /// 为第 index 条准备流式会话（只取头部，不做整集下载）
     func prepareFeed(at index: Int) {
-        guard index >= 0, index < feedItems.count else { return }
-        let item = feedItems[index]
-        if feedPrepared[item.drama.id] != nil { return }
-        Task {
-            do {
-                let file = try await prepare(item.episode)
-                feedPrepared[item.drama.id] = file
-            } catch {
-                // 单条失败不影响整个流
-            }
-        }
+        ensureFeedSession(at: index)
     }
 
     func feedFile(_ item: FeedItem) -> URL? { feedPrepared[item.drama.id] }

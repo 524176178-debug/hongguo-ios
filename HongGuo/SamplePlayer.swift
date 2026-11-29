@@ -71,6 +71,10 @@ final class SampleSource {
 
     /// 一次取一段：从 from 到 to（时间序，含两端）的连续采样，
     /// 合并成一次 Range 请求，解密后放进缓存。
+    /// 取数据或解密失败时把原因报出去。
+    /// 没有这个，失败就是一张黑屏，外面完全无从判断卡在哪一步。
+    var onError: ((String) -> Void)?
+
     func fetch(samples: Range<Int>, plainOffsets: [Int], sizes: [Int], delta: Int) async {
         let list = Array(samples).filter { $0 >= 0 && $0 < plainOffsets.count }
         guard let first = list.first, let last = list.last else { return }
@@ -81,6 +85,12 @@ final class SampleSource {
             return m
         }
         guard !missing.isEmpty else { return }
+
+        guard !info.keyBytes.isEmpty else {
+            unlock(missing)
+            onError?("解密密钥为空")
+            return
+        }
 
         let start = plainOffsets[first] + delta
         let end = plainOffsets[last] + delta + sizes[last]
@@ -93,7 +103,9 @@ final class SampleSource {
         do {
             let (data, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse, http.statusCode < 400, !data.isEmpty else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
                 unlock(missing)
+                onError?("取数据 HTTP \(code)")
                 return
             }
             // 服务器可能忽略 Range 直接回整包，要按实际起点对齐
@@ -104,11 +116,15 @@ final class SampleSource {
                 actualStart = 0
             }
 
+            var failed = 0
             for i in list {
                 let off = plainOffsets[i] + delta
                 let size = sizes[i]
                 let begin = off - actualStart
-                guard begin >= 0, begin + size <= data.count else { continue }
+                guard begin >= 0, begin + size <= data.count else {
+                    failed += 1
+                    continue
+                }
                 let cipher = data.subdata(in: begin..<(begin + size))
                 let ivHex = track.iv(at: offsetToEntry[off] ?? -1)
                 let counter: [UInt8]
@@ -119,11 +135,17 @@ final class SampleSource {
                 }
                 if let plain = AESCTR.decrypt(cipher, key: info.keyBytes, counter: counter) {
                     store(i, plain)
+                } else {
+                    failed += 1
                 }
             }
             unlock(missing)
+            if failed > 0 {
+                onError?("解密失败 \(failed)/\(list.count) 帧（key \(info.keyBytes.count) 字节）")
+            }
         } catch {
             unlock(missing)
+            onError?("取数据失败：\(error.localizedDescription)")
         }
     }
 
@@ -195,6 +217,8 @@ final class SamplePlayer: ObservableObject {
     private var generation = 0
     /// 结尾回调只触发一次
     private var reachedEnd = false
+    /// 已喂进图层最后一帧的显示时间
+    private var lastPts: Double = 0
 
     /// 前瞻窗口：解到「当前位置 + 这个秒数」为止
     private let lookahead: Double = 2.5
@@ -202,8 +226,9 @@ final class SamplePlayer: ObservableObject {
     private let batch = 24
 
     init() {
-        synchronizer.addRenderer(layer)
-        synchronizer.addRenderer(audioRenderer)
+        // 只让画面层自己按 PTS 走。
+        // 不把 layer 挂到 synchronizer 上：synchronizer 会等*所有* renderer 都有数据
+        // 才推进时间轴，音频只要一时半会儿取不到帧，视频就一帧都不显示，表现为纯黑屏。
         layer.videoGravity = .resizeAspect
 
         tickTask = Task { [weak self] in
@@ -221,21 +246,16 @@ final class SamplePlayer: ObservableObject {
     }
 
     private func tick() {
-        let t = synchronizer.currentTime().seconds
-        if t.isFinite, t > 0 {
-            position = t
-            onTick?(t, duration)
-            if duration > 1, t >= duration - 0.15, !reachedEnd {
-                reachedEnd = true
-                onEnd?()
-            }
-        }
         if layer.status == .failed {
+            // 解码器出错后必须 flush 才能继续收帧
             layer.flush()
+            if failed == nil { failed = "解码器重置（\(layer.error?.localizedDescription ?? "未知"))" }
         }
-        if audioRenderer.status == .failed {
-            audioRenderer.flush()
+        if duration > 1, position >= duration - 0.2, !reachedEnd {
+            reachedEnd = true
+            onEnd?()
         }
+        onTick?(position, duration)
     }
 
     // MARK: - 装载
@@ -248,10 +268,10 @@ final class SamplePlayer: ObservableObject {
 
         failed = nil
         position = startAt
+        lastPts = startAt
         reachedEnd = false
         videoNext = 0
         audioNext = 0
-        synchronizer.setRate(0, time: .zero)
         layer.flush()
         audioRenderer.flush()
 
@@ -275,62 +295,59 @@ final class SamplePlayer: ObservableObject {
             failed = "视频参数集解析失败"
             return
         }
-        if let a = index.audio {
-            audioDesc = a.makeFormatDescription()
-            if let info = session.info.audio {
-                audioSource = SampleSource(info: session.info, track: info, url: session.sourceURL, delta: session.info.delta)
+        // 取数据出错要立刻反映到界面上，否则只剩一张黑屏
+        let makeSource = { [weak self] (t: StreamTrackInit) -> SampleSource in
+            let s = SampleSource(info: session.info, track: t, url: session.sourceURL, delta: session.info.delta)
+            s.onError = { [weak self] msg in
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    if self.failed == nil { self.failed = msg }
+                }
             }
+            return s
         }
         if let info = session.info.video {
-            videoSource = SampleSource(info: session.info, track: info, url: session.sourceURL, delta: session.info.delta)
-        }
-
-        let startIdx = sampleIndex(at: startAt, track: v)
-        videoNext = startIdx
-        if let a = index.audio {
-            audioNext = sampleIndex(at: startAt, track: a)
+            videoSource = makeSource(info)
+        } else {
+            failed = "缺少视频采样表"
+            return
         }
 
         // 从最近的同步帧开始解，否则前面几帧解不出来
-        videoNext = previousSync(at: videoNext, track: v)
-
-        let time = CMTime(seconds: startAt, preferredTimescale: 600)
-        synchronizer.setRate(1.0, time: time)
+        videoNext = previousSync(at: sampleIndex(at: startAt, track: v), track: v)
         isPlaying = true
+        layer.requestMediaDataIfNecessary()
         startPump(gen: gen, startAt: startAt)
     }
 
     func play() {
-        if !isPlaying {
-            synchronizer.setRate(1.0, time: synchronizer.currentTime())
-            isPlaying = true
-        }
+        guard !isPlaying else { return }
+        isPlaying = true
+        layer.requestMediaDataIfNecessary()
     }
 
     func pause() {
-        synchronizer.setRate(0, time: synchronizer.currentTime())
         isPlaying = false
+        layer.stopRequestingMediaData()
     }
 
     func seek(to seconds: Double) {
         guard let v = videoTrack else { return }
-        position = seconds
+        let upper = duration > 0 ? duration : seconds
+        let s = max(0, min(upper, seconds))
+        position = s
+        lastPts = s
         reachedEnd = false
         layer.flush()
-        audioRenderer.flush()
-        videoNext = previousSync(at: sampleIndex(at: seconds, track: v), track: v)
-        if let a = audioTrack {
-            audioNext = sampleIndex(at: seconds, track: a)
-        }
-        // 保持当前播放/暂停状态和倍速，不要被 seek 重置回 1x
-        synchronizer.setRate(isPlaying ? rate : 0, time: CMTime(seconds: seconds, preferredTimescale: 600))
+        videoNext = previousSync(at: sampleIndex(at: s, track: v), track: v)
+        if isPlaying { layer.requestMediaDataIfNecessary() }
     }
 
     func stop() {
         generation += 1
         pumpTask?.cancel()
-        synchronizer.setRate(0, time: .zero)
         layer.flush()
+        layer.stopRequestingMediaData()
         audioRenderer.flush()
         stopSources()
         isPlaying = false
@@ -349,10 +366,9 @@ final class SamplePlayer: ObservableObject {
     }
 
     func setRate(_ r: Float) {
+        // 画面层没挂同步器，速率暂时不生效：先保证能出画面，
+        // 变速等画面稳定后再接（届时改用 synchronizer 驱动并补齐音频）
         rate = r
-        if isPlaying {
-            synchronizer.setRate(r, time: synchronizer.currentTime())
-        }
     }
 
     private func stopSources() {
@@ -394,22 +410,25 @@ final class SamplePlayer: ObservableObject {
     }
 
     /// 喂一批。返回是否真的喂了东西（决定要不要马上再喂一轮）。
+    ///
+    /// 不做时间窗前瞻：图层自己的缓冲上限就是最好的窗口。
+    /// 只要 isReadyForMoreMediaData 为真就继续喂，塞满了自然停下来。
     private func pumpOnce(gen: Int) -> Bool {
         guard gen == generation else { return false }
+        guard isPlaying else { return false }
         guard let v = videoTrack, let vDesc = videoDesc else { return false }
         guard let source = videoSource else { return false }
 
         let delta = source.info.delta
-        let now = synchronizer.currentTime().seconds
-        let horizon = now + lookahead
         var fed = false
 
         // ---- 视频 ----
         while videoNext < v.count {
-            let t = Double(v.pts[videoNext]) / Double(v.timescale)
-            if t > horizon { break }
+            if !layer.isReadyForMoreMediaData { break }
             if let plain = source.cached(videoNext) {
                 enqueueVideo(plain, index: videoNext, desc: vDesc, track: v)
+                lastPts = Double(v.pts[videoNext]) / Double(v.timescale)
+                position = lastPts
                 videoNext += 1
                 fed = true
             } else {
@@ -424,31 +443,6 @@ final class SamplePlayer: ObservableObject {
                     )
                 }
                 break
-            }
-        }
-
-        // ---- 音频 ----
-        if let a = audioTrack, let aDesc = audioDesc, let aSource = audioSource {
-            while audioNext < a.count {
-                let t = Double(a.pts[audioNext]) / Double(a.timescale)
-                if t > horizon { break }
-                if let plain = aSource.cached(audioNext) {
-                    enqueueAudio(plain, index: audioNext, desc: aDesc, track: a)
-                    audioNext += 1
-                    fed = true
-                } else {
-                    let from = audioNext
-                    let to = min(a.count, audioNext + batch * 4)
-                    Task {
-                        await aSource.fetch(
-                            samples: from..<to,
-                            plainOffsets: a.offsets,
-                            sizes: a.sizes,
-                            delta: delta
-                        )
-                    }
-                    break
-                }
             }
         }
 
@@ -544,19 +538,40 @@ final class SamplePlayer: ObservableObject {
 struct SampleVideoSurface: UIViewRepresentable {
     let layer: AVSampleBufferDisplayLayer
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.backgroundColor = .black
-        layer.frame = view.bounds
-        layer.videoGravity = .resizeAspect
-        view.layer.addSublayer(layer)
-        return view
+    /// 画面层必须跟着宿主视图的尺寸走。
+    /// 只在 updateUIView 里设 frame 是不够的：那时视图往往还是 zero 尺寸，
+    /// 之后布局变化不会再回调，layer 就永远是 0×0 —— 表现为有声无画的黑屏。
+    final class HostView: UIView {
+        let videoLayer: AVSampleBufferDisplayLayer
+
+        init(videoLayer: AVSampleBufferDisplayLayer) {
+            self.videoLayer = videoLayer
+            super.init(frame: .zero)
+            backgroundColor = .black
+            self.layer.addSublayer(videoLayer)
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            videoLayer.frame = bounds
+            CATransaction.commit()
+        }
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.frame = uiView.bounds
-        CATransaction.commit()
+    func makeUIView(context: Context) -> HostView {
+        layer.videoGravity = .resizeAspect
+        return HostView(videoLayer: layer)
+    }
+
+    func updateUIView(_ uiView: HostView, context: Context) {
+        if uiView.videoLayer.frame != uiView.bounds {
+            uiView.setNeedsLayout()
+        }
     }
 }

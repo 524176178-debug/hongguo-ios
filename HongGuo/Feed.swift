@@ -118,7 +118,7 @@ private struct FeedCard: View {
                     ProgressView()
                         .progressViewStyle(.circular)
                         .tint(.white)
-                    if isActive, let err = store.lastStreamError {
+                    if isActive, let err = engine.failed ?? store.lastStreamError {
                         Text(err)
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.9))

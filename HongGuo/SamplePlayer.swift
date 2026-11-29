@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import AVFoundation
 import CoreMedia
 import VideoToolbox

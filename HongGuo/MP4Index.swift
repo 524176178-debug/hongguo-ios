@@ -1,4 +1,5 @@
 import Foundation
+import AudioToolbox
 import CoreMedia
 import VideoToolbox
 
@@ -7,11 +8,11 @@ import VideoToolbox
 /// 这里的 offset 都是「明文坐标」（plainHead 里的 stco 已经被 patchChunkOffsets
 /// 调整过），要取密文时再加上 StreamInit.delta 就是原始文件坐标。
 struct MP4TrackIndex {
-    let trackId: Int
+    var trackId: Int
     let isVideo: Bool
     let timescale: Int32
-    let width: Int
-    let height: Int
+    var width: Int
+    var height: Int
 
     /// avcC 的 NAL 参数集（SPS/PPS）或 hvcC 的三组（VPS/SPS/PPS）
     var parameterSets: [[UInt8]] = []

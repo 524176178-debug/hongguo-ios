@@ -344,7 +344,8 @@ final class SamplePlayer: ObservableObject {
     /// Objective-C 异常，Swift 无法捕获 —— 这就是换集闪退。
     /// 换新图层就没这个问题，旧图层连同它队里的东西一起被丢掉。
     private func rebuildLayer() {
-        synchronizer.removeRenderer(layer)
+        // removeRenderer 必须带时间点；这个重载是同步的，返回时旧图层已真正脱离时间轴
+        synchronizer.removeRenderer(layer, at: .zero)
         layer.flush()
         let fresh = AVSampleBufferDisplayLayer()
         fresh.videoGravity = .resizeAspect

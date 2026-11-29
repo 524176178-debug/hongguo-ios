@@ -26,7 +26,6 @@ struct FeedScreen: View {
                                 FeedCard(
                                     store: store,
                                     item: item,
-                                    file: store.feedFile(item),
                                     isActive: i == index
                                 )
                                 .frame(width: geo.size.width, height: geo.size.height)

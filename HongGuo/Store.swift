@@ -487,7 +487,7 @@ final class AppStore: ObservableObject {
     /// 只取头部 512KB 就能起播：之后播到哪取到哪，不用等整集下载。
     func makeStreamSession(vid: String) async -> StreamSession? {
         do {
-            let info = try await Chain.shared.playback(vid: episode.id, quality: quality)
+            let info = try await Chain.shared.playback(vid: vid, quality: quality)
             guard let url = URL(string: info.url), !info.spadeA.isEmpty else { return nil }
 
             var req = URLRequest(url: url)

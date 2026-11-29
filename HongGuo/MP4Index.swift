@@ -22,6 +22,10 @@ struct MP4TrackIndex {
 
     /// mp4a 的 AudioSpecificConfig
     var audioConfig: [UInt8] = []
+    /// 完整的 esds 载荷（version/flags + 0x03 ES_Descriptor 整段）。
+    /// Apple 文档对 MPEG-4 AAC 的 magicCookie 要求是「the ESDS」，
+    /// 只传最里层那 2~4 字节 ASC，渲染器对不上 ASBD，直接进 .failed。
+    var esdsCookie: [UInt8] = []
     var sampleRate: Int = 44100
     var channels: Int = 2
     /// 音频格式描述创建失败时的 OSStatus，用来定位「有画面没声音」到底断在哪
@@ -129,9 +133,11 @@ struct MP4TrackIndex {
             )
 
             // 这个函数名字带 CM 前缀，属于 CoreMedia；不带前缀的 AudioFormatDescriptionCreate 不存在
+            // magicCookie 优先用完整 esds 载荷；只有拿不到时才退回 ASC
+            let cookie = esdsCookie.isEmpty ? audioConfig : esdsCookie
             var out: CMAudioFormatDescription?
             let status: OSStatus = withUnsafePointer(to: &asbd) { asbdPtr in
-                audioConfig.withUnsafeBufferPointer { cfg -> OSStatus in
+                cookie.withUnsafeBufferPointer { cfg -> OSStatus in
                     CMAudioFormatDescriptionCreate(
                         allocator: kCFAllocatorDefault,
                         asbd: asbdPtr,
@@ -513,6 +519,10 @@ struct MP4Index {
     /// AudioSpecificConfig 在最里层。只在顶层扫 0x05 永远扫不到，
     /// audioConfig 一直是空的 —— 表现就是「有画面但一点声音都没有」。
     private static func readESDS(_ data: Data, _ box: Box, into track: inout MP4TrackIndex) {
+        // 先原样留下整段 esds 载荷：它就是 magicCookie 要的东西
+        if box.start < box.end {
+            track.esdsCookie = [UInt8](data[box.start..<box.end])
+        }
         var p = box.start + 4
         let end = box.end
         var depth = 0

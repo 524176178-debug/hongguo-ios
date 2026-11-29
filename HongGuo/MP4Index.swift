@@ -1,3 +1,4 @@
+// v0.6.4a · VisualSampleEntry 子盒子起点修正为 +86；hvcC 只取 VPS/SPS/PPS
 import Foundation
 import AudioToolbox
 import CoreMedia
@@ -58,6 +59,8 @@ struct MP4TrackIndex {
                 return ptrs.withUnsafeMutableBufferPointer { pp -> OSStatus in
                     lens.withUnsafeMutableBufferPointer { ss -> OSStatus in
                         if isHEVC {
+                            // HEVC 必须 VPS+SPS+PPS 齐全，少一个建不出解码器
+                            guard pp.count >= 3 else { return OSStatus(-1) }
                             return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
                                 allocator: kCFAllocatorDefault,
                                 parameterSetCount: pp.count,
@@ -71,7 +74,7 @@ struct MP4TrackIndex {
                             guard pp.count >= 2 else { return OSStatus(-1) }
                             return CMVideoFormatDescriptionCreateFromH264ParameterSets(
                                 allocator: kCFAllocatorDefault,
-                                parameterSetCount: 2,
+                                parameterSetCount: pp.count,
                                 parameterSetPointers: pp.baseAddress!,
                                 parameterSetSizes: ss.baseAddress!,
                                 nalUnitHeaderLength: nalHeaderLength,
@@ -366,10 +369,18 @@ struct MP4Index {
         let format = data.typeString(entryStart + 4)
 
         if track.isVideo {
-            // VisualSampleEntry: 8(header) + 70 固定字段，子盒子从 +86 开始
-            track.width = Int(data.be16(entryStart + 8 + 24))
-            track.height = Int(data.be16(entryStart + 8 + 26))
-            if let cfg = boxes(data, entryStart + 8 + 70, entryEnd).first(where: {
+            // VisualSampleEntry 布局（从 entry 的 size 字段算起）：
+            //   size(4) type(4) reserved(6) data_reference_index(2)   -> 16
+            //   pre_defined(2) reserved(2) pre_defined(12)            -> 32
+            //   width(2)@32 height(2)@34                              -> 36
+            //   horizresolution(4) vertresolution(4) reserved(4)
+            //   frame_count(2) compressorname(32) depth(2) pre_defined(2)
+            //   子盒子从 +86 开始，不是 +78：那 8 字节是 reserved(6)+dref(2)，
+            //   从 78 开始会把 compressorname 当成 size 读，解出天文数字后直接 break，
+            //   结果 parameterSets 永远是空数组，建解码器时抱参数错误。
+            track.width = Int(data.be16(entryStart + 32))
+            track.height = Int(data.be16(entryStart + 34))
+            if let cfg = boxes(data, entryStart + 86, entryEnd).first(where: {
                 $0.type == "avcC" || $0.type == "hvcC"
             }) {
                 if cfg.type == "avcC" {
@@ -425,6 +436,10 @@ struct MP4Index {
     }
 
     /// hvcC：结构与 avcC 不同，三组数组（VPS/SPS/PPS）
+    ///
+    /// 实测样本里 numArrays=4，除了 VPS(32)/SPS(33)/PPS(34) 还带一组 SEI(39)。
+    /// CMVideoFormatDescriptionCreateFromHEVCParameterSets 只认前三种，
+    /// 混进 SEI 会直接返回参数错误 —— 所以这里按类型过滤，并且固定 32/33/34 的顺序。
     private static func readHVCC(_ data: Data, _ box: Box, into track: inout MP4TrackIndex) {
         guard box.start + 23 <= box.end else { return }
         let lengthSize = Int32(data.byte(box.start + 21) & 0x03) + 1
@@ -435,9 +450,12 @@ struct MP4Index {
         guard p < box.end else { return }
         let numArrays = Int(data.byte(p))
         p += 1
-        var sets: [[UInt8]] = []
+
+        var byType: [Int: [[UInt8]]] = [:]
         for _ in 0..<numArrays {
             guard p + 3 <= box.end else { break }
+            // 数组头 3 字节：completeness/reserved/nal_unit_type(1) + numNalus(2)
+            let nalType = Int(data.byte(p) & 0x3F)
             let numNalus = Int(data.be16(p + 1))
             p += 3
             for _ in 0..<numNalus {
@@ -445,9 +463,16 @@ struct MP4Index {
                 let len = Int(data.be16(p))
                 p += 2
                 guard p + len <= box.end else { break }
-                sets.append([UInt8](data[p..<(p + len)]))
+                if nalType == 32 || nalType == 33 || nalType == 34 {
+                    byType[nalType, default: []].append([UInt8](data[p..<(p + len)]))
+                }
                 p += len
             }
+        }
+
+        var sets: [[UInt8]] = []
+        for t in [32, 33, 34] {
+            if let group = byType[t] { sets.append(contentsOf: group) }
         }
         track.parameterSets = sets
     }

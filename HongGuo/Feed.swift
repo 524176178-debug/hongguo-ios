@@ -114,20 +114,27 @@ private struct FeedCard: View {
                 // 还没准备好：先显示封面，不让屏幕空着
                 RemoteImage(url: item.drama.cover)
                     .ignoresSafeArea()
-                VStack(spacing: 10) {
-                    ProgressView()
-                        .progressViewStyle(.circular)
-                        .tint(.white)
-                    if isActive, let err = engine.failed ?? store.lastStreamError {
-                        Text(err)
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.9))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 28)
-                            .padding(.vertical, 6)
-                            .background(.black.opacity(0.45), in: Capsule())
-                    }
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+            }
+
+            // 失败原因必须显示在最外层：会话建好但解码参数解析失败时，
+            // 画面只是一片黑，没有这行字根本看不出问题出在哪
+            if isActive, let err = engine.failed ?? store.lastStreamError {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.white.opacity(0.85))
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 8)
+                        .background(.black.opacity(0.55), in: Capsule())
                 }
+                .allowsHitTesting(false)
             }
 
             LinearGradient(
@@ -197,11 +204,14 @@ private struct FeedCard: View {
     private func activate() {
         guard isActive else { return }
         guard let session = store.feedSession(item) else { return }
-        if engine.duration <= 0 {
-            engine.load(session: session, startAt: 0)
-        } else {
+        if engine.duration > 0 {
             engine.play()
+            return
         }
+        // 已经失败过的不要再试：onAppear / onChange 会反复触发，
+        // 每次都重新解析一遍索引只会让界面更卡
+        if engine.failed != nil { return }
+        engine.load(session: session, startAt: 0)
     }
 }
 

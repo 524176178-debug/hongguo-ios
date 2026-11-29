@@ -116,7 +116,7 @@ private struct FeedCard: View {
                     .tint(.white)
             } else {
                 // 还没准备好：先显示封面，不让屏幕空着
-                RemoteImage(item.drama.cover)
+                RemoteImage(url: item.drama.cover)
                     .ignoresSafeArea()
                 ProgressView()
                     .progressViewStyle(.circular)

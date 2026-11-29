@@ -421,7 +421,7 @@ final class AppStore: ObservableObject {
         defer { preparing.remove(episode.id) }
 
         playStatus = "正在取流第 \(episode.index + 1) 集…"
-        let info = try await Chain.shared.playback(vid: vid, quality: quality)
+        let info = try await Chain.shared.playback(vid: episode.id, quality: quality)
         guard let url = URL(string: info.url) else { throw HGError("直链非法") }
 
         let label = info.definition.isEmpty ? "" : "（\(info.definition)）"
@@ -443,7 +443,7 @@ final class AppStore: ObservableObject {
         }
 
         let file = cacheDirectory.appendingPathComponent("hg-\(episode.id).mp4")
-        try output.write(to: file, options: .atomic)
+        try output.write(to: file, options: Data.WritingOptions.atomic)
         prepared[episode.id] = file
         memorize(file)
         return file
@@ -533,10 +533,10 @@ final class AppStore: ObservableObject {
         feedLoading = true
         defer { feedLoading = false }
         do {
-            let rows = try await Chain.shared.rank("hot", limit: 12)
+            let rows = try await Upstream.shared.rank(homeBoard, limit: 12)
             var items: [FeedItem] = []
             for drama in rows {
-                let eps = try await Chain.shared.episodes(seriesId: drama.id)
+                let eps = try await Upstream.shared.episodes(seriesId: drama.id)
                 if let first = eps.first {
                     items.append(FeedItem(drama: drama, episode: first))
                 }

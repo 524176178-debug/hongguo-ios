@@ -22,7 +22,7 @@ final class StreamSession {
         self.asset = AVURLAsset(url: fake, options: [
             AVURLAssetPreferPreciseDurationAndTimingKey: true,
         ])
-        self.asset.resourceLoader.setDelegate(loader, queue: loader.queue)
+        self.asset.resourceLoader.setDelegate(self.loader, queue: self.loader.queue)
     }
 
     func tearDown() {
@@ -175,7 +175,7 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate {
         let origEnd = plainEnd + info.delta
 
         // 解密必须按 sample 边界对齐，否则分片解不完整
-        let aligned = Chain.shared.streamAlign(start: origStart, end: origEnd, sid: info.vid) ?? (origStart, origEnd)
+        let aligned = Chain.shared.streamAlign(start: origStart, end: origEnd, sid: self.info.vid) ?? (origStart, origEnd)
         var fetchEnd = aligned.1
         if fetchEnd > info.plainLen + info.delta { fetchEnd = info.plainLen + info.delta }
         guard fetchEnd > aligned.0 else {
@@ -199,7 +199,7 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate {
                     self.fail(request, "取流失败: \(error?.localizedDescription ?? "空响应")")
                     return
                 }
-                guard let plain = Chain.shared.streamDecrypt(chunk: data, origOffset: aligned.0, sid: info.vid) else {
+                guard let plain = Chain.shared.streamDecrypt(chunk: data, origOffset: aligned.0, sid: self.info.vid) else {
                     self.fail(request, "解密失败")
                     return
                 }

@@ -1,4 +1,4 @@
-// v0.6.6a · 修复播完连环触发导致的闪退（duration 归零 + videoNext>0 守卫）；fetch 重试
+// v0.6.7a · 前后台切换自愈：flush 后回到关键帧并同步时间轴，不再停在「解码器重置（未知）」
 import Foundation
 import SwiftUI
 import AVFoundation
@@ -253,6 +253,14 @@ final class SamplePlayer: ObservableObject {
     private let lookahead: Double = 2.5
     /// 每次批量取的采样数
     private let batch = 24
+    /// 前后台通知的观察者
+    private var observers: [NSObjectProtocol] = []
+    /// 解码器连续自愈次数：成功出帧就归零，超过阈值才认定真的坏了
+    private var recoverCount = 0
+    /// 进后台前是否正在播：回前台据此决定要不要自动继续
+    private var wasPlayingBeforeBackground = false
+    /// 上一次尝试自愈的时间，用来节流
+    private var lastRecoverAt = Date.distantPast
 
     init() {
         layer.videoGravity = .resizeAspect
@@ -262,6 +270,26 @@ final class SamplePlayer: ObservableObject {
         // 只挂视频层：audioRenderer 一旦也挂上去而暂时取不到音频帧，
         // synchronizer 会等所有 renderer 就绪才推进时间轴，画面就一帧都不显示。
         synchronizer.addRenderer(layer)
+
+        // 前后台切换必须管：iOS 在后台会回收硬件解码器，
+        // 回前台时 layer.status 变成 .failed 而且 error 往往是 nil，
+        // 不重建就只能显示「解码器重置（未知）」。进入后台时主动停住，
+        // 省得解码器被系统抢走时还在往队列里塞帧。
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.wasPlayingBeforeBackground = self.isPlaying
+                self.pause()
+            }
+        })
+        observers.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.resumeAfterForeground() }
+        })
 
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -275,13 +303,52 @@ final class SamplePlayer: ObservableObject {
     deinit {
         pumpTask?.cancel()
         tickTask?.cancel()
+        for o in observers { NotificationCenter.default.removeObserver(o) }
+    }
+
+    /// 回前台：解码器多半已经被系统回收，重建后再接着放
+    private func resumeAfterForeground() {
+        guard videoTrack != nil else { return }
+        if layer.status == .failed { recoverDecoder() }
+        if wasPlayingBeforeBackground {
+            wasPlayingBeforeBackground = false
+            play()
+        }
+    }
+
+    /// 解码器失效后的自愈：清空队列，并退到当前时间点之前的关键帧重喂。
+    ///
+    /// 只 flush 是没用的 —— 队列里的帧全丢了，而 videoNext 还停在原来的位置，
+    /// 继续喂下去都是依赖前面帧的 P 帧，解不出来只会再一次 failed，死循环。
+    /// 时间轴也要一起挪到那个关键帧，否则喂进去的帧 PTS 全落后，
+    /// 会被 synchronizer 当成追赶帧立刻丢掉，画面依然不动。
+    private func recoverDecoder() {
+        layer.flush()
+        guard let v = videoTrack else { return }
+        let now = synchronizer.currentTime().seconds
+        let anchored = (now.isFinite && now > 0) ? now : position
+        videoNext = previousSync(at: sampleIndex(at: anchored, track: v), track: v)
+        let keyPts = Double(v.pts[videoNext]) / Double(v.timescale)
+        synchronizer.setRate(isPlaying ? rate : 0, time: CMTime(seconds: keyPts, preferredTimescale: 600))
+        position = keyPts
     }
 
     private func tick() {
         if layer.status == .failed {
-            // 解码器出错后必须 flush 才能继续收帧
-            layer.flush()
-            if failed == nil { failed = "解码器重置（\(layer.error?.localizedDescription ?? "未知"))" }
+            // 自愈要节流：重喂之后要等网络把关键帧取回来才会恢复，
+            // 每 200ms 都 flush 一次反而永远等不到那一帧
+            let now = Date()
+            if now.timeIntervalSince(lastRecoverAt) > 0.4 {
+                lastRecoverAt = now
+                recoverCount += 1
+                if recoverCount > 8 {
+                    if failed == nil {
+                        failed = "解码器重置（\(layer.error?.localizedDescription ?? "硬件解码器不可用"))"
+                    }
+                } else {
+                    recoverDecoder()
+                }
+            }
         }
         // 进度以 synchronizer 的时间轴为准。
         // 不能用「已经喂到第几帧」去估：图层有缓冲，喂进去不等于放到了那里。
@@ -314,6 +381,7 @@ final class SamplePlayer: ObservableObject {
         position = startAt
         lastPts = startAt
         reachedEnd = false
+        recoverCount = 0
         // 时长必须清零：解析成功前它还是上一集的值，
         // 留着的话 tick 会拿旧的 duration 去比新的 position，误判成播完
         duration = 0
@@ -373,7 +441,13 @@ final class SamplePlayer: ObservableObject {
     func play() {
         guard !isPlaying else { return }
         isPlaying = true
-        synchronizer.setRate(rate, time: synchronizer.currentTime())
+        // 解码器可能还卡在 failed：先自愈再恢复，否则点两下屏幕也没画面
+        if layer.status == .failed {
+            recoverCount = 0
+            recoverDecoder()
+        } else {
+            synchronizer.setRate(rate, time: synchronizer.currentTime())
+        }
     }
 
     func pause() {
@@ -521,6 +595,13 @@ final class SamplePlayer: ObservableObject {
         ) else { return }
         if layer.status == .failed { layer.flush() }
         layer.enqueue(sample)
+
+        // 又能正常收帧了：把自愈计数和解码器类错误提示一起清掉，
+        // 否则后台切回来报过一次「解码器重置」就一直挂在屏幕上
+        if layer.status == .rendering {
+            recoverCount = 0
+            if let f = failed, f.hasPrefix("解码器重置") { failed = nil }
+        }
     }
 
     private func enqueueAudio(_ plain: Data, index: Int, desc: CMFormatDescription, track: MP4TrackIndex) {

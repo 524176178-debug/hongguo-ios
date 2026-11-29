@@ -2,35 +2,21 @@ name: iOS build
 
 # 在 GitHub 的 macOS runner 上编译出未签名 IPA。
 #
-# ── 关于 runner 标签，务必别改 ──
-# 只能用 macos-13 / macos-14 / macos-15 这三个标准标签。
-# 形如 macos-14-arm64-us-xl、macos-14-large、macos-14-xlarge 的是
-# GitHub「larger runner」配置名，要 Team/Enterprise 计划外加付费才有，
-# 个人账号引用它会直接报：
-#   The configuration 'macos-14-arm64-us-xl' is not supported
-# 这种错误发生在 job 调度阶段，所有步骤一个都不会跑。
+# runs-on 只能填这三个标准标签之一：macos-13 / macos-14 / macos-15
+# 一个字都不要往后加。任何后缀都指向 GitHub 的付费大机器配置，
+# 免费账号填了会在 job 调度阶段直接失败，所有步骤一个都不会执行。
+# 这里用 macos-15（Xcode 16），这台机器上已验证过能编通。
 #
-# 私有仓库跑 macOS 按 10 倍扣分钟：一次约 5 分钟 → 实际扣 50 分钟。
+# 私有仓库跑 macOS 按 10 倍扣分钟：一次约 5 分钟 → 账上扣 50 分钟。
 
 on:
   push:
     branches: ["**"]
   workflow_dispatch:
-    inputs:
-      runner:
-        description: "macOS runner 标签（默认 macos-14，只在手动触发时可选）"
-        required: false
-        default: "macos-14"
-        type: choice
-        options:
-          - macos-14
-          - macos-15
-          - macos-13
 
 jobs:
   build:
-    # push 触发时 inputs 为空，自动回退到 macos-14
-    runs-on: ${{ inputs.runner || 'macos-14' }}
+    runs-on: macos-15
     timeout-minutes: 30
 
     steps:
@@ -39,7 +25,10 @@ jobs:
       - name: 环境自检
         run: |
           set -e
-          echo "runner 标签: ${{ runner.os }} / ${{ runner.arch }}"
+          # 这行数字用来确认本次运行用的是哪一版 workflow。
+          # 日志里看不到 "workflow rev: 4" 就说明跑的还是旧文件。
+          echo "workflow rev: 4"
+          echo "runner: macos-15"
           echo "实际架构: $(uname -m)"
           sw_vers
           echo "--- Xcode ---"
@@ -50,14 +39,26 @@ jobs:
           ls -la project.yml
 
       - name: 安装 xcodegen
-        run: brew install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: 检查运行时
         run: |
           set -e
-          test -s HongGuo/Resources/jsc/runtime.js \
+          JS=HongGuo/Resources/jsc/runtime.js
+          test -s "$JS" \
             || (echo "::error::缺少 runtime.js，先在本地执行 node tools/build-runtime.mjs" && exit 1)
-          du -h HongGuo/Resources/jsc/runtime.js
+          SIZE=$(wc -c < "$JS")
+          echo "runtime.js: $SIZE 字节"
+          if [ "$SIZE" -lt 400000 ]; then
+            echo "::error::runtime.js 只有 $SIZE 字节，上传可能不完整"
+            exit 1
+          fi
+          echo "--- Swift 文件 ---"
+          ls -la HongGuo/*.swift
 
       - name: 生成 Xcode 工程
         run: |
@@ -83,6 +84,40 @@ jobs:
           echo "--- 编译结束 ---"
           tail -n 5 build.log
 
+      - name: 验证产物能不能装
+        run: |
+          set -e
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          if [ -z "$APP" ]; then
+            echo "::error::没有产出 .app"
+            find build -name "*.app" -maxdepth 6 | head
+            exit 1
+          fi
+          echo "=== .app 总体大小 ==="
+          du -sh "$APP"
+          echo "=== Info.plist 关键字段 ==="
+          PB=/usr/libexec/PlistBuddy
+          for key in CFBundleIdentifier CFBundleExecutable CFBundleName MinimumOSVersion UIBackgroundModes UISupportedInterfaceOrientations; do
+            printf "  %-32s " "$key"
+            $PB -c "Print :$key" "$APP/Info.plist" 2>/dev/null || echo "(缺失)"
+          done
+          echo "=== 可执行文件架构 ==="
+          EXE="$APP/$(basename "$APP" .app)"
+          if [ -f "$EXE" ]; then
+            ls -lh "$EXE"
+            lipo -info "$EXE" || file "$EXE"
+          else
+            echo "::error::找不到可执行文件 $EXE"
+            exit 1
+          fi
+          echo "=== runtime.js 是否进包 ==="
+          find "$APP" -name "runtime.js" -exec ls -lh {} \;
+          echo "=== 签名残留（未签名包应该没有）==="
+          ls -d "$APP/_CodeSignature" 2>/dev/null || echo "  无 _CodeSignature（正常）"
+          ls "$APP/embedded.mobileprovision" 2>/dev/null || echo "  无 embedded.mobileprovision（正常）"
+          echo "=== 顶层内容 ==="
+          ls -la "$APP" | head -20
+
       - name: 打未签名 IPA
         run: |
           set -e
@@ -92,14 +127,14 @@ jobs:
             exit 1
           fi
           echo "产物: $APP"
-          echo "--- 包内是否含 runtime.js ---"
-          find "$APP" -name "runtime.js" -exec du -h {} \;
           rm -rf Payload hongguo-unsigned.ipa
           mkdir -p Payload
-          cp -R "$APP" Payload/
-          zip -qr hongguo-unsigned.ipa Payload
+          # 用 ditto 保留资源分支和权限，cp -R 在部分情况下会丢扩展属性和执行位
+          ditto "$APP" "Payload/$(basename "$APP")"
+          zip -qry hongguo-unsigned.ipa Payload
           ls -lh hongguo-unsigned.ipa
-          echo "IPA_SIZE=$(du -h hongguo-unsigned.ipa | cut -f1)" >> "$GITHUB_ENV"
+          echo "--- 确认 zip 内执行权限 ---"
+          unzip -Z "hongguo-unsigned.ipa" | grep -E "Payload/[^/]+\.app/[^/]+$" | head -5
 
       - name: 编译日志（失败时也上传）
         if: always()

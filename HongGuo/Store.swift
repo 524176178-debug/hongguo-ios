@@ -514,10 +514,12 @@ final class AppStore: ObservableObject {
             // playback 必须放到后台跑。它内部要拿 JS 上下文的锁，
             // 锁被后台的签名线程占着的时候，在 MainActor 上等锁会把主线程整个挂住 ——
             // 表现就是播放页点左上角返回完全没反应，像被什么挡住了。
+            // quality 是主线程上的属性，detached 闭包里不能隐式读，先在外部取出来。
+            let q = quality
             let info: PlaybackInfo
             do {
                 info = try await Task.detached(priority: .userInitiated) {
-                    try await Chain.shared.playback(vid: vid, quality: quality)
+                    try await Chain.shared.playback(vid: vid, quality: q)
                 }.value
             } catch {
                 lastStreamError = "请求失败：\(error.localizedDescription)"

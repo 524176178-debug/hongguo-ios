@@ -1,4 +1,4 @@
-// v0.6.13a · is/loading 防重入（session 陆续建成会反复触发 load，generation 自食其果导致永远黑屏）
+// v0.6.13b · 索引解析改走 @MainActor 方法回主线程（嵌套闭包解包 weak self 在 Swift 6 会报错）
 import Foundation
 import SwiftUI
 import AVFoundation
@@ -448,13 +448,19 @@ final class SamplePlayer: ObservableObject {
         // 在主线程 parse 会把整个界面卡住 —— 表现就是点了返回却没反应、
         // 或者界面「后台在加载数据」那种僵死感。
         let head = session.info.plainHead
+        let target = startAt
         Task.detached(priority: .userInitiated) { [weak self] in
             let parsed = try? MP4Index.parse(head)
-            await MainActor.run {
-                guard let self = self, self.generation == gen else { return }
-                self.apply(index: parsed, session: session, startAt: startAt, gen: gen)
-            }
+            // 走一个 @MainActor 方法回主线程，而不是嵌套闭包里解包 self：
+            // 后者会被判成「在并发代码里引用可变捕获」，Swift 6 是错误。
+            await self?.applyOnMain(index: parsed, session: session, startAt: target, gen: gen)
         }
+    }
+
+    @MainActor
+    private func applyOnMain(index parsed: MP4Index?, session: StreamSession, startAt: Double, gen: Int) {
+        guard generation == gen else { return }
+        apply(index: parsed, session: session, startAt: startAt, gen: gen)
     }
 
     /// 索引解析完成后的装配，回到主线程执行

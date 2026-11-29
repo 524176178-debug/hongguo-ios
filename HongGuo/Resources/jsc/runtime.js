@@ -8559,11 +8559,21 @@ function fetchPlayback(vid, quality) {
 /**
  * 给宿主的取流入口：结果用注入的 done(ok, payloadJson) 回调送回，
  * 省掉 Swift 侧桥接 Promise 的麻烦。
+ *
+ * 两种调用形式都支持：
+ *   playbackAsync(vid, done)              // 默认 best
+ *   playbackAsync(vid, quality, done)     // 指定清晰度
+ *
  * @param {string} vid
- * @param {function} done
+ * @param {string|function} quality 清晰度，或直接是回调
+ * @param {function} [done]
  */
-function playbackAsync(vid, done) {
-  fetchPlayback(vid).then(
+function playbackAsync(vid, quality, done) {
+  if (typeof quality === 'function') {
+    done = quality;
+    quality = 'best';
+  }
+  fetchPlayback(vid, quality || 'best').then(
     function (r) {
       done(true, JSON.stringify({
         url: r.url,

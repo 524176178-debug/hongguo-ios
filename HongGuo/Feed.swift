@@ -135,7 +135,7 @@ private struct FeedCard: View {
 
             // 失败原因必须显示在最外层：会话建好但解码参数解析失败时，
             // 画面只是一片黑，没有这行字根本看不出问题出在哪
-            if isActive, let err = engine.failed ?? store.lastStreamError {
+            if isActive, let err = engine.failed ?? store.feedErrors[item.drama.id] ?? store.lastStreamError {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 30))

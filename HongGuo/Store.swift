@@ -517,28 +517,47 @@ final class AppStore: ObservableObject {
                 return nil
             }
 
-            var req = URLRequest(url: url)
-            // 只取 192KB：实测 moov 结束在约 93KB 处，取 512KB 纯属浪费带宽，
-            // 首页每部剧都要等这 320KB 的额外下载，直接拖慢首帧
-            req.setValue("bytes=0-196607", forHTTPHeaderField: "Range")
-            req.timeoutInterval = 15
-            let (head, response) = try await downloadSession.data(for: req)
-            guard let http = response as? HTTPURLResponse, http.statusCode < 400 else {
-                lastStreamError = "取头部失败 HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)"
-                return nil
-            }
-
+            // 头部按阶梯取，不再一刀切 192KB。
+            // moov 的大小随剧集长度差别很大：短剧 90KB 就够，长剧可能几百 KB。
+            // 切太小会让一部分剧 streamOpen 直接返回空 —— 那条就永远黑屏，
+            // 而且报错只在最后一条上显示出来，看起来像是「只有某几条坏」。
+            // 从小往大试，解析成功立刻停，正常情况还是只下载 192KB。
+            let ladder = [196_608, 786_432, 2_097_152]
             var total = 0
-            if let cr = http.value(forHTTPHeaderField: "content-range"),
-               let slash = cr.lastIndex(of: "/") {
-                total = Int(cr[cr.index(after: slash)...]) ?? 0
-            }
-            if total <= 0 { total = head.count }
+            var parsed: StreamInit?
+            var headBytes = 0
 
-            guard let parsed = await Chain.shared.streamOpenAsync(
-                head: head, fileLen: total, spadeBase64: info.spadeA, sid: vid
-            ) else {
-                lastStreamError = "流式索引建立失败（streamOpen 返回空）"
+            for limit in ladder {
+                var req = URLRequest(url: url)
+                req.setValue("bytes=0-\(limit - 1)", forHTTPHeaderField: "Range")
+                req.timeoutInterval = 15
+                let (head, response) = try await downloadSession.data(for: req)
+                guard let http = response as? HTTPURLResponse, http.statusCode < 400 else {
+                    lastStreamError = "取头部失败 HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)"
+                    return nil
+                }
+
+                var size = 0
+                if let cr = http.value(forHTTPHeaderField: "content-range"),
+                   let slash = cr.lastIndex(of: "/") {
+                    size = Int(cr[cr.index(after: slash)...]) ?? 0
+                }
+                if size <= 0 { size = head.count }
+                total = size
+                headBytes = head.count
+
+                if let done = await Chain.shared.streamOpenAsync(
+                    head: head, fileLen: total, spadeBase64: info.spadeA, sid: vid
+                ) {
+                    parsed = done
+                    break
+                }
+                // 这次已经取到文件末尾还是解析不出，再放大没有意义
+                if head.count < limit { break }
+            }
+
+            guard let parsed = parsed else {
+                lastStreamError = "流式索引建立失败（头部 \(headBytes) 字节内找不到 moov）"
                 return nil
             }
 
@@ -587,6 +606,9 @@ final class AppStore: ObservableObject {
     @Published var feedSessions: [String: StreamSession] = [:]
     /// 最近一次取流失败的原因，直接显示在首屏，免得只能靠猜
     @Published var lastStreamError: String?
+    /// 按条目记录失败原因。lastStreamError 是全局的，一条成功后就被清空，
+    /// 于是「哪条坏了」完全看不出来 —— 只能看到某一条纯黑。
+    @Published var feedErrors: [String: String] = [:]
     /// 解密会话池：建好就留着，同一集再进直接命中，不再签名/索引/解密
     private var sessionCache: [String: StreamSession] = [:]
     private var sessionOrder: [String] = []
@@ -660,8 +682,13 @@ final class AppStore: ObservableObject {
         guard index >= 0, index < feedItems.count else { return }
         let item = feedItems[index]
         if feedSessions[item.drama.id] != nil { return }
-        guard let session = await makeStreamSession(vid: item.episode.id) else { return }
+        guard let session = await makeStreamSession(vid: item.episode.id) else {
+            // 记到这一条自己头上，否则只有最后一条的错误能看到
+            feedErrors[item.drama.id] = lastStreamError ?? "建立流式会话失败"
+            return
+        }
         feedSessions[item.drama.id] = session
+        feedErrors[item.drama.id] = nil
         feedSessionOrder.append(item.drama.id)
         trimFeedSessions()
     }

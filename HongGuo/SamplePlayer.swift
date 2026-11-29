@@ -1,4 +1,4 @@
-// v0.6.9a · 换集重建整个显示图层（flush 不保证队列清空，旧帧混新格式会抛异常闪退）
+// v0.6.12a · 接入音频（audioRenderer 挂 synchronizer，双首帧到齐才启动时间轴）+ 索引后台解析
 import Foundation
 import SwiftUI
 import AVFoundation
@@ -245,6 +245,17 @@ final class SamplePlayer: ObservableObject {
 
     private var videoNext = 0
     private var audioNext = 0
+    /// audioRenderer 是否已经挂到 synchronizer 上
+    private var audioAttached = false
+    /// 挂上音频时的起始游标：用来判断「挂上了却一帧都没喂进去」
+    private var audioStartIndex = 0
+    /// 音频起播的最后期限。到点还没喂进任何帧就摘掉，退回纯视频
+    private var audioDeadline = Date.distantPast
+    /// 本次 load 的起始视频游标
+    private var videoStartIndex = 0
+    /// 时间轴是否已启动。synchronizer 会等所有挂着的 renderer 都有数据才推进，
+    /// 所以必须等音视频各自喂进至少一帧再 setRate(1)，否则一开始就是黑屏等数据。
+    private var timelineStarted = false
     private var pumpTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
     private var generation = 0
@@ -265,14 +276,24 @@ final class SamplePlayer: ObservableObject {
     private var wasPlayingBeforeBackground = false
     /// 上一次尝试自愈的时间，用来节流
     private var lastRecoverAt = Date.distantPast
+    /// 音频会话只需要配置一次
+    private static var audioSessionReady = false
 
     init() {
         layer.videoGravity = .resizeAspect
+
+        // 音频会话必须配成 playback：否则侧边静音开关一拨就没声音，
+        // 而且会被当成「提示音」，一响就把别的 App 的音频掐掉。
+        // 这段以前只在废弃的 PlayerEngine 里，SamplePlayer 从来没配过。
+        if !Self.audioSessionReady {
+            Self.audioSessionReady = true
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+
         // 图层必须挂到 synchronizer 上，它才会按 PTS 定时出画。
         // 不挂的语义是「来一帧就显示一帧」，喂多快就播多快 ——
         // 表现是整集几秒钟放完，而且泵送全速会把连接池打满，连带取数据超时。
-        // 只挂视频层：audioRenderer 一旦也挂上去而暂时取不到音频帧，
-        // synchronizer 会等所有 renderer 就绪才推进时间轴，画面就一帧都不显示。
         synchronizer.addRenderer(layer)
 
         // 前后台切换必须管：iOS 在后台会回收硬件解码器，
@@ -354,6 +375,11 @@ final class SamplePlayer: ObservableObject {
     }
 
     private func tick() {
+        // 音频救火：挂了 audioRenderer 却迟迟喂不进一帧，时间轴会被它拖死，
+        // 表现和之前那次全黑屏一模一样。到点就摘下，退回纯视频。
+        if audioAttached, audioNext == audioStartIndex, Date() > audioDeadline {
+            detachAudio()
+        }
         if layer.status == .failed {
             // 自愈要节流：重喂之后要等网络把关键帧取回来才会恢复，
             // 每 200ms 都 flush 一次反而永远等不到那一帧
@@ -412,7 +438,22 @@ final class SamplePlayer: ObservableObject {
         rebuildLayer()
         audioRenderer.flush()
 
-        guard let index = try? MP4Index.parse(session.info.plainHead) else {
+        // 索引必须放后台解析。头部按阶梯最多会取到 2MB，
+        // 在主线程 parse 会把整个界面卡住 —— 表现就是点了返回却没反应、
+        // 或者界面「后台在加载数据」那种僵死感。
+        let head = session.info.plainHead
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let parsed = try? MP4Index.parse(head)
+            await MainActor.run {
+                guard let self = self, self.generation == gen else { return }
+                self.apply(index: parsed, session: session, startAt: startAt, gen: gen)
+            }
+        }
+    }
+
+    /// 索引解析完成后的装配，回到主线程执行
+    private func apply(index parsed: MP4Index?, session: StreamSession, startAt: Double, gen: Int) {
+        guard let index = parsed else {
             failed = "mp4 索引解析失败"
             return
         }
@@ -452,10 +493,48 @@ final class SamplePlayer: ObservableObject {
 
         // 从最近的同步帧开始解，否则前面几帧解不出来
         videoNext = previousSync(at: sampleIndex(at: startAt, track: v), track: v)
-        // 时间轴从目标位置起步：图层按 PTS 定时出画，喂多快都不会加速
-        synchronizer.setRate(1.0, time: CMTime(seconds: startAt, preferredTimescale: 600))
+        videoStartIndex = videoNext
+        timelineStarted = false
+
+        // ---- 音频 ----
+        // 只有音频轨道、参数集、采样表三者齐全才挂 audioRenderer：
+        // synchronizer 会等所有挂上去的 renderer 都有数据才推进时间轴，
+        // 音频一旦取不到帧，画面就一帧都不显示 —— 之前那次全黑屏就是这个。
+        if let a = index.audio,
+           let aDesc = a.makeFormatDescription(),
+           let aInfo = session.info.audio {
+            audioTrack = a
+            audioDesc = aDesc
+            audioSource = makeSource(aInfo)
+            audioNext = previousSync(at: sampleIndex(at: startAt, track: a), track: a)
+            audioStartIndex = audioNext
+            audioDeadline = Date().addingTimeInterval(1.5)
+            if !audioAttached {
+                synchronizer.addRenderer(audioRenderer)
+                audioAttached = true
+            }
+        } else {
+            audioTrack = nil
+            audioDesc = nil
+            audioSource = nil
+            detachAudio()
+        }
+
+        // 时间轴先停在起始位置：等音视频都喂进至少一帧再走。
+        // 一开始就 setRate(1) 的话，synchronizer 会等没数据的 renderer，
+        // 画面就一直停着 —— 那几秒在用户眼里就是黑屏。
+        synchronizer.setRate(0, time: CMTime(seconds: startAt, preferredTimescale: 600))
         isPlaying = true
         startPump(gen: gen, startAt: startAt)
+    }
+
+    /// 音频轨不可用时把 audioRenderer 摘下来，退回纯视频。
+    /// 留着它但不喂帧，会让整个时间轴永远停住。
+    private func detachAudio() {
+        guard audioAttached else { return }
+        synchronizer.removeRenderer(audioRenderer, at: .zero)
+        audioRenderer.flush()
+        audioAttached = false
     }
 
     func play() {
@@ -465,7 +544,8 @@ final class SamplePlayer: ObservableObject {
         if layer.status == .failed {
             recoverCount = 0
             recoverDecoder()
-        } else {
+        } else if timelineStarted {
+            // 还没开始走就交给 pumpOnce：它会在音视频首帧到齐后自己启动
             synchronizer.setRate(rate, time: synchronizer.currentTime())
         }
     }
@@ -486,7 +566,10 @@ final class SamplePlayer: ObservableObject {
         reachedEnd = false
         synchronizer.setRate(0, time: .zero)
         layer.flush()
+        audioRenderer.flush()
         videoNext = previousSync(at: sampleIndex(at: s, track: v), track: v)
+        // 音频游标也要跟着跳，否则声音还停在原处
+        if let a = audioTrack { audioNext = previousSync(at: sampleIndex(at: s, track: a), track: a) }
         // 暂停状态下也回到 s：rate=0 会停在那里，pump 喂的帧显示成静止画面
         synchronizer.setRate(isPlaying ? rate : 0, time: CMTime(seconds: s, preferredTimescale: 600))
     }
@@ -603,6 +686,45 @@ final class SamplePlayer: ObservableObject {
         }
 
         buffered = Double(videoNext) / Double(max(1, v.count)) * duration
+
+        // ---- 音频 ----
+        // 音频有自己的游标：它的采样时刻和视频轴是两套，不能共用 videoNext。
+        // 只有在音频轨道确实挂上 synchronizer 时才喂，否则喂了也没人播。
+        if audioAttached, let a = audioTrack, let aDesc = audioDesc, let aSource = audioSource {
+            while audioNext < a.count {
+                if !audioRenderer.isReadyForMoreMediaData { break }
+                let at = Double(a.pts[audioNext]) / Double(a.timescale)
+                if at > horizon { break }
+                if let plain = aSource.cached(audioNext) {
+                    if !plain.isEmpty {
+                        enqueueAudio(plain, index: audioNext, desc: aDesc, track: a)
+                    }
+                    audioNext += 1
+                } else {
+                    let from = audioNext
+                    // 音频帧比视频小得多，一次多取一些，少发几趟请求
+                    let to = min(a.count, audioNext + batch * 3)
+                    Task {
+                        await aSource.fetch(
+                            samples: from..<to,
+                            plainOffsets: a.offsets,
+                            sizes: a.sizes,
+                            delta: aSource.info.delta
+                        )
+                    }
+                    break
+                }
+            }
+        }
+
+        // 两边的首帧都到位了才启动时间轴
+        if !timelineStarted,
+           videoNext > videoStartIndex,
+           !audioAttached || audioNext > audioStartIndex {
+            timelineStarted = true
+            synchronizer.setRate(rate, time: synchronizer.currentTime())
+        }
+
         return fed
     }
 

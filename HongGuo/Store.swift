@@ -578,10 +578,10 @@ final class AppStore: ObservableObject {
     private func trimSessions() {
         // 上限要盖住「首页预建的 6 条 + 正在播的 1 条 + 详情页预取」，否则
         // 刚建好的首屏会话会被这里清掉，滑回去只剩封面
-        guard sessionOrder.count > 12 else { return }
+        guard sessionOrder.count > 16 else { return }
         let protected = Set(feedSessions.values.map { $0.vid })
         var i = 0
-        while sessionOrder.count > 12 && i < sessionOrder.count {
+        while sessionOrder.count > 16 && i < sessionOrder.count {
             let vid = sessionOrder[i]
             if protected.contains(vid) || vid == playTarget?.episodeId {
                 i += 1
@@ -641,12 +641,17 @@ final class AppStore: ObservableObject {
                 return out.sorted { $0.0 < $1.0 }.map { $0.1 }
             }
             feedItems = fetched
-            // 列表先显示出来，再在后台按顺序逐条建会话。
-            // 不 await 在这里：await 会让 feedLoading 一直为 true，首屏一直空白。
-            // 也不用并发：并发只会一起去抢 Chain 的 JS 锁，完成顺序不可控。
+            // 列表先显示出来，会话在后台建。
+            // 第 1 条单独先建（它在首屏，必须最快），其余全部并发。
+            // 之前只建 4 条：滑到第 5 条开始就要从零走完
+            // 签名 → 取头 → 建索引 → 解首帧，那一段一定慢。
+            // 整列表一起建，滑到哪条都已经就绪，这才是「秒开」的前提。
             Task {
-                for i in 0..<min(4, fetched.count) {
-                    await ensureFeedSessionSync(at: i)
+                await ensureFeedSessionSync(at: 0)
+                await withTaskGroup(of: Void.self) { group in
+                    for i in 1..<fetched.count {
+                        group.addTask { await self.ensureFeedSessionSync(at: i) }
+                    }
                 }
             }
         } catch {
@@ -701,7 +706,7 @@ final class AppStore: ObservableObject {
         // 只从视图字典里摘掉，不销毁会话 —— 生命周期归 sessionCache 管，
         // 否则滑回来的时候命中的是一个已经关掉的会话。
         // 上限要大于「预建条数」，否则刚建好就被自己摘掉，滑过去就是黑屏。
-        while feedSessionOrder.count > 6 {
+        while feedSessionOrder.count > 10 {
             let key = feedSessionOrder.removeFirst()
             feedSessions[key] = nil
         }
@@ -716,8 +721,11 @@ final class AppStore: ObservableObject {
     private func openForFeed(_ drama: Drama) {
         Task {
             await open(drama)
-            // 点「去追剧」的语义就是直接开播。open() 只拉详情、不发 playTarget，
-            // 少了这一步点了完全没有反应 —— 按钮生效但界面不动
+            // 点「去追剧」直接开播。但不要无条件播第一集：
+            // open() 可能很慢，用户此时已经在播放页选好了某一集，
+            // 这里再 startPlayback(first) 会把他选的覆盖回第一集 ——
+            // 表现就是「第一次选集总是播第一集，再选才正常」
+            guard playTarget == nil else { return }
             if let first = episodes.first {
                 await startPlayback(drama: drama, episode: first, resume: 0)
             }

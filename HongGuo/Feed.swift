@@ -19,10 +19,12 @@ struct FeedScreen: View {
                 if store.feedItems.isEmpty {
                     FeedPlaceholder(loading: store.feedLoading)
                 } else {
-                    // 只渲染当前及前后各一条，滑动手感跟手
+                    // 渲染当前及前后各两条。窗口太窄时卡片会被销毁重建，
+                    // 而 engine 是 @StateObject、随卡片一起没，
+                    // 滑走再滑回来就要重新 load —— 期间就是黑的。
                     ZStack {
                         ForEach(Array(store.feedItems.enumerated()), id: \.element.id) { i, item in
-                            if abs(i - index) <= 1 {
+                            if abs(i - index) <= 2 {
                                 FeedCard(
                                     store: store,
                                     item: item,
@@ -121,6 +123,16 @@ private struct FeedCard: View {
                     .tint(.white)
             }
 
+            // 点画面暂停/继续。必须放成独立的一层、且位于内容之下：
+            // 之前挂在卡片根上的 onTapGesture 会抢掉「去追剧」按钮的点击，
+            // 表现就是按钮点了完全没反应。
+            Color.clear
+                .contentShape(Rectangle())
+                .ignoresSafeArea()
+                .onTapGesture {
+                    if engine.isPlaying { engine.pause() } else { engine.play() }
+                }
+
             // 失败原因必须显示在最外层：会话建好但解码参数解析失败时，
             // 画面只是一片黑，没有这行字根本看不出问题出在哪
             if isActive, let err = engine.failed ?? store.lastStreamError {
@@ -198,9 +210,6 @@ private struct FeedCard: View {
             if active { activate() } else { engine.pause() }
         }
         .onChange(of: store.feedSessions.count) { _ in activate() }
-        .onTapGesture {
-            if engine.isPlaying { engine.pause() } else { engine.play() }
-        }
     }
 
     private func activate() {

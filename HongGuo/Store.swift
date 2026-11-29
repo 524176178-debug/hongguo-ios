@@ -306,12 +306,10 @@ final class AppStore: ObservableObject {
         do {
             episodes = try await Upstream.shared.episodes(seriesId: drama.id)
             if let first = episodes.first {
-                // 预热的是流式会话（只取 512KB 头部），不是整集文件
+                // 预热流式会话（只取 192KB 头部）。不再延迟 1 秒：
+                // 用户点进去就要立刻播，晚 1 秒等于白等
                 let vid = first.id
-                Task {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    _ = await makeStreamSession(vid: vid)
-                }
+                Task { _ = await makeStreamSession(vid: vid) }
             }
         } catch {
             message = error.localizedDescription
@@ -520,7 +518,9 @@ final class AppStore: ObservableObject {
             }
 
             var req = URLRequest(url: url)
-            req.setValue("bytes=0-524287", forHTTPHeaderField: "Range")
+            // 只取 192KB：实测 moov 结束在约 93KB 处，取 512KB 纯属浪费带宽，
+            // 首页每部剧都要等这 320KB 的额外下载，直接拖慢首帧
+            req.setValue("bytes=0-196607", forHTTPHeaderField: "Range")
             req.timeoutInterval = 15
             let (head, response) = try await downloadSession.data(for: req)
             guard let http = response as? HTTPURLResponse, http.statusCode < 400 else {
@@ -599,19 +599,29 @@ final class AppStore: ObservableObject {
         feedLoading = true
         defer { feedLoading = false }
         do {
-            let rows = try await Upstream.shared.rank(homeBoard, limit: 12)
-            var items: [FeedItem] = []
-            for drama in rows {
-                let eps = try await Upstream.shared.episodes(seriesId: drama.id)
-                if let first = eps.first {
-                    items.append(FeedItem(drama: drama, episode: first))
+            let rows = try await Upstream.shared.rank(homeBoard, limit: 8)
+            // 详情必须并发拉：8 部剧串行请求，每部几百毫秒，光这一步就要三四秒，
+            // 全部建完才出首屏 —— 这正是「首页加载太慢」的主因。
+            // Upstream 没有共享可变状态，episodes() 并发调用是安全的。
+            let fetched: [FeedItem] = await withTaskGroup(of: (Int, FeedItem?).self) { group in
+                for (i, drama) in rows.prefix(8).enumerated() {
+                    group.addTask {
+                        guard let eps = try? await Upstream.shared.episodes(seriesId: drama.id),
+                              let first = eps.first else { return (i, nil) }
+                        return (i, FeedItem(drama: drama, episode: first))
+                    }
                 }
-                if items.count >= 8 { break }
+                var out: [(Int, FeedItem)] = []
+                for await (i, item) in group {
+                    if let item = item { out.append((i, item)) }
+                }
+                // 按榜单原顺序还原，否则首页顺序每次刷新都在跳
+                return out.sorted { $0.0 < $1.0 }.map { $0.1 }
             }
-            feedItems = items
+            feedItems = fetched
             // 前几条立刻建会话，滑到就有画面。
             // 只建 3 条不够：用户很快滑到第 4 条时那边还没开始建，看到的就是黑屏。
-            for i in 0..<min(6, items.count) {
+            for i in 0..<min(6, fetched.count) {
                 ensureFeedSession(at: i)
             }
         } catch {
@@ -671,7 +681,14 @@ final class AppStore: ObservableObject {
     }
 
     private func openForFeed(_ drama: Drama) {
-        Task { await open(drama) }
+        Task {
+            await open(drama)
+            // 点「去追剧」的语义就是直接开播。open() 只拉详情、不发 playTarget，
+            // 少了这一步点了完全没有反应 —— 按钮生效但界面不动
+            if let first = episodes.first {
+                await startPlayback(drama: drama, episode: first, resume: 0)
+            }
+        }
     }
 
     private func memorize(_ file: URL) {

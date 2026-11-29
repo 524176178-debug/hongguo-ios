@@ -1,3 +1,4 @@
+// v0.6.3b · 本文件不含 requestMediaDataIfNecessary（该接口属于 AVSampleBufferVideoRenderer，图层没有）
 import Foundation
 import SwiftUI
 import AVFoundation
@@ -316,19 +317,18 @@ final class SamplePlayer: ObservableObject {
         // 从最近的同步帧开始解，否则前面几帧解不出来
         videoNext = previousSync(at: sampleIndex(at: startAt, track: v), track: v)
         isPlaying = true
-        layer.requestMediaDataIfNecessary()
         startPump(gen: gen, startAt: startAt)
     }
 
     func play() {
         guard !isPlaying else { return }
         isPlaying = true
-        layer.requestMediaDataIfNecessary()
     }
 
     func pause() {
+        guard isPlaying else { return }
         isPlaying = false
-        layer.stopRequestingMediaData()
+        layer.flush()
     }
 
     func seek(to seconds: Double) {
@@ -340,14 +340,12 @@ final class SamplePlayer: ObservableObject {
         reachedEnd = false
         layer.flush()
         videoNext = previousSync(at: sampleIndex(at: s, track: v), track: v)
-        if isPlaying { layer.requestMediaDataIfNecessary() }
     }
 
     func stop() {
         generation += 1
         pumpTask?.cancel()
         layer.flush()
-        layer.stopRequestingMediaData()
         audioRenderer.flush()
         stopSources()
         isPlaying = false

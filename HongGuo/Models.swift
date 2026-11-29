@@ -140,3 +140,10 @@ struct PlayTarget: Identifiable, Equatable {
     let quality: String
     let definition: String
 }
+
+/// 沉浸流里的一条：某部剧的第 1 集
+struct FeedItem: Identifiable, Equatable {
+    let drama: Drama
+    let episode: Episode
+    var id: String { drama.id }
+}

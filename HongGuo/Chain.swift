@@ -261,8 +261,11 @@ final class Chain {
                 )
                 resumeOnce(.success(info))
             }
-            ctx.setObject(done, forKeyedSubscript: "__hgPlaybackDone" as NSString)
-            guard let callback = ctx.objectForKeyedSubscript("__hgPlaybackDone") else {
+            // 回调键必须唯一。预取和切集可能同时取流，用固定键会让后一次
+            // 覆盖前一次，于是先发起的那次永远收不到回调 —— 表现就是「下一集很慢」。
+            let callbackKey = "__hgPlaybackDone_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            ctx.setObject(done, forKeyedSubscript: callbackKey as NSString)
+            guard let callback = ctx.objectForKeyedSubscript(callbackKey) else {
                 lock.unlock()
                 resumeOnce(.failure(HGError("回调注入失败")))
                 return
@@ -270,6 +273,183 @@ final class Chain {
             fn.call(withArguments: [vid, quality, callback])
             lock.unlock()
         }
+    }
+
+    // MARK: - 解密（后台线程）
+
+    /// 解密专用的 JSContext。
+    ///
+    /// 主上下文的解密跑在调用线程上，4MB 要 370ms 左右；播放中做这件事
+    /// 正好卡住主线程，画面就会一顿。这里单开一个上下文，固定在自己的
+    /// 串行队列上跑，和主上下文互不干扰。
+    final class DecryptWorker {
+        private let queue = DispatchQueue(label: "hongguo.decrypt", qos: .userInitiated)
+        private var context: JSContext?
+        private var ready = false
+        private var warmedUp = false
+
+        /// 只允许在 queue 上调用。首次调用会同步加载并编译 runtime.js。
+        private func loadIfNeeded() {
+            guard !warmedUp else { return }
+            warmedUp = true
+            guard let url = Bundle.main.url(forResource: "runtime", withExtension: "js")
+                ?? Bundle.main.url(forResource: "runtime", withExtension: "js", subdirectory: "jsc"),
+                  let code = try? String(contentsOf: url, encoding: .utf8) else { return }
+            guard let ctx = JSContext() else { return }
+            ctx.exceptionHandler = { _, exception in
+                guard let exception = exception else { return }
+                NSLog("[hongguo-js-decrypt] %@", String(describing: exception))
+            }
+            ctx.evaluateScript(code)
+            guard let rt = ctx.objectForKeyedSubscript("HongGuoRuntime"), !rt.isUndefined else { return }
+            context = ctx
+            ready = true
+        }
+
+        func warmUp() {
+            queue.async { [weak self] in
+                self?.loadIfNeeded()
+            }
+        }
+
+        func decrypt(spade: String, cipher: Data, completion: @escaping (Data?) -> Void) {
+            queue.async { [weak self] in
+                guard let self = self else {
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
+                // 同队列内同步执行，第一次解密也能直接用上上下文
+                self.loadIfNeeded()
+                guard self.ready,
+                      let ctx = self.context,
+                      let rt = ctx.objectForKeyedSubscript("HongGuoRuntime"),
+                      let fn = rt.objectForKeyedSubscript("decryptToBase64") else {
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
+                let base64 = cipher.base64EncodedString()
+                var output: Data?
+                if let result = fn.call(withArguments: [spade, base64]),
+                   let dict = result.toDictionary() as? [String: Any],
+                   let text = dict["base64"] as? String {
+                    output = Data(base64Encoded: text)
+                }
+                DispatchQueue.main.async { completion(output) }
+            }
+        }
+
+        // MARK: - 流式（在 ResourceLoader 的后台队列里同步调用）
+
+        func streamOpenSync(head: Data, fileLen: Int, spadeA: String, sid: String) -> StreamInit? {
+            var out: StreamInit?
+            queue.sync {
+                loadIfNeeded()
+                guard ready,
+                      let ctx = context,
+                      let rt = ctx.objectForKeyedSubscript("HongGuoRuntime"),
+                      let fn = rt.objectForKeyedSubscript("streamOpen") else { return }
+                guard let res = fn.call(withArguments: [head.base64EncodedString(), fileLen, spadeA, sid]),
+                      let dict = res.toDictionary() as? [String: Any],
+                      dict["error"] == nil else { return }
+                guard let headB64 = dict["plainHead"] as? String,
+                      let plainHead = Data(base64Encoded: headB64),
+                      let count = dict["sampleCount"] as? NSNumber,
+                      count.intValue > 0 else { return }
+                out = StreamInit(
+                    vid: sid,
+                    plainHead: plainHead,
+                    plainHeadLen: (dict["plainHeadLen"] as? NSNumber)?.intValue ?? plainHead.count,
+                    plainLen: (dict["plainLen"] as? NSNumber)?.intValue ?? 0,
+                    plainMdatPayload: (dict["plainMdatPayload"] as? NSNumber)?.intValue ?? 0,
+                    origMdatPayload: (dict["mdatPayloadOrig"] as? NSNumber)?.intValue ?? 0,
+                    delta: (dict["delta"] as? NSNumber)?.intValue ?? 0,
+                    sampleCount: count.intValue
+                )
+            }
+            return out
+        }
+
+        func streamAlignSync(start: Int, end: Int, sid: String) -> (Int, Int)? {
+            var out: (Int, Int)?
+            queue.sync {
+                loadIfNeeded()
+                guard ready,
+                      let ctx = context,
+                      let rt = ctx.objectForKeyedSubscript("HongGuoRuntime"),
+                      let fn = rt.objectForKeyedSubscript("streamAlign") else { return }
+                guard let res = fn.call(withArguments: [start, end, sid]),
+                      let dict = res.toDictionary() as? [String: Any],
+                      dict["error"] == nil,
+                      let a = dict["start"] as? NSNumber,
+                      let b = dict["end"] as? NSNumber else { return }
+                out = (a.intValue, b.intValue)
+            }
+            return out
+        }
+
+        func streamDecryptSync(chunk: Data, origOffset: Int, sid: String) -> Data? {
+            var out: Data?
+            queue.sync {
+                loadIfNeeded()
+                guard ready,
+                      let ctx = context,
+                      let rt = ctx.objectForKeyedSubscript("HongGuoRuntime"),
+                      let fn = rt.objectForKeyedSubscript("streamDecrypt") else { return }
+                guard let res = fn.call(withArguments: [chunk.base64EncodedString(), origOffset, sid]),
+                      let dict = res.toDictionary() as? [String: Any],
+                      dict["error"] == nil,
+                      let text = dict["base64"] as? String else { return }
+                out = Data(base64Encoded: text)
+            }
+            return out
+        }
+
+        func streamCloseSync(sid: String) {
+            queue.sync {
+                guard ready,
+                      let ctx = context,
+                      let rt = ctx.objectForKeyedSubscript("HongGuoRuntime"),
+                      let fn = rt.objectForKeyedSubscript("streamClose") else { return }
+                fn.call(withArguments: [sid])
+            }
+        }
+    }
+
+    private let decryptWorker = DecryptWorker()
+
+    /// 提前把解密上下文热起来，避免第一次解密多等一截
+    func warmUpDecryptor() {
+        decryptWorker.warmUp()
+    }
+
+    /// 后台解密，不占用主线程
+    func decryptAsync(spadeBase64: String, cipher: Data) async -> Data? {
+        await withCheckedContinuation { continuation in
+            decryptWorker.decrypt(spade: spadeBase64, cipher: cipher) { result in
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    // MARK: - 流式播放
+
+    /// 用文件头部建立流式会话：之后可以按任意范围解密，不必等整集下载完。
+    func streamOpen(head: Data, fileLen: Int, spadeBase64: String, sid: String) -> StreamInit? {
+        decryptWorker.streamOpenSync(head: head, fileLen: fileLen, spadeA: spadeBase64, sid: sid)
+    }
+
+    /// 把明文范围扩展到 sample 边界，返回对应的原始文件范围。
+    func streamAlign(start: Int, end: Int, sid: String) -> (Int, Int)? {
+        decryptWorker.streamAlignSync(start: start, end: end, sid: sid)
+    }
+
+    /// 解密一段原始文件的密文。
+    func streamDecrypt(chunk: Data, origOffset: Int, sid: String) -> Data? {
+        decryptWorker.streamDecryptSync(chunk: chunk, origOffset: origOffset, sid: sid)
+    }
+
+    func streamClose(sid: String) {
+        decryptWorker.streamCloseSync(sid: sid)
     }
 
     /// 启动自检：算法跑一遍，界面能据此判断运行时是否健康
@@ -280,4 +460,16 @@ final class Chain {
               let fn = runtime.objectForKeyedSubscript("selfTest") else { return [:] }
         return (fn.call(withArguments: [])?.toDictionary() as? [String: Any]) ?? [:]
     }
+}
+
+/// 一次流式会话的元信息（由 JS 侧建立索引后返回）
+struct StreamInit {
+    let vid: String
+    let plainHead: Data        // 剥离加密信令后的文件头部
+    let plainHeadLen: Int
+    let plainLen: Int          // 明文总长
+    let plainMdatPayload: Int  // 明文里 mdat 负载起点
+    let origMdatPayload: Int   // 原始文件里 mdat 负载起点
+    let delta: Int             // 原始 → 明文 的偏移差
+    let sampleCount: Int
 }

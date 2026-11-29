@@ -18,6 +18,9 @@ final class PlayerEngine: ObservableObject {
     @Published var rate: Float = 1.0
     @Published var failed: String?
 
+    /// 流式会话要一直被持有，否则加载器被释放，播放立刻失败
+    private var streamSession: StreamSession?
+
     var onEnd: (() -> Void)?
     var onTick: ((Double, Double) -> Void)?
 
@@ -77,9 +80,47 @@ final class PlayerEngine: ObservableObject {
         statusCancel = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
+        streamSession?.tearDown()
+        streamSession = nil
+    }
+
+    /// 流式播放：AVPlayer 从资源加载器现取现解，不必等整集下载完
+    func loadStream(_ session: StreamSession, startAt: Double, autoplay: Bool) {
+        streamSession = session
+        let item = AVPlayerItem(asset: session.asset)
+        player.replaceCurrentItem(with: item)
+        duration = 0
+        position = 0
+        buffered = 0
+        failed = nil
+
+        statusCancel?.cancel()
+        statusCancel = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    switch status {
+                    case .readyToPlay:
+                        if startAt > 0.5 {
+                            self.player.seek(
+                                to: CMTime(seconds: startAt, preferredTimescale: 600),
+                                toleranceBefore: .zero, toleranceAfter: .zero
+                            )
+                        }
+                        if autoplay { self.play() }
+                    case .failed:
+                        self.failed = item.error?.localizedDescription ?? "播放失败"
+                    default:
+                        break
+                    }
+                }
+            }
     }
 
     func load(url: URL, startAt: Double, autoplay: Bool) {
+        streamSession?.tearDown()
+        streamSession = nil
         let item = AVPlayerItem(url: url)
         player.replaceCurrentItem(with: item)
         duration = 0
@@ -242,7 +283,7 @@ struct PlayerScreen: View {
     @State private var hudText: String?
     @State private var hudIcon: String?
 
-    private enum DragMode { case none, seek, brightness, volume }
+    private enum DragMode { case none, seek, brightness, volume, episode }
 
     private var target: PlayTarget? { store.playTarget }
 
@@ -325,25 +366,34 @@ struct PlayerScreen: View {
                 .gesture(
                     DragGesture(minimumDistance: 12)
                         .onChanged { value in
-                            let third = geo.size.width / 3
+                            let width = geo.size.width
+                            let height = max(1, Double(geo.size.height))
+                            let edge = width * 0.16
+
                             if dragMode == .none {
                                 let x = value.startLocation.x
-                                if x < third {
+                                if x < edge {
                                     dragMode = .brightness
                                     dragStartValue = Double(UIScreen.main.brightness)
-                                } else if x > third * 2 {
+                                } else if x > width - edge {
                                     dragMode = .volume
                                     dragStartValue = Double(AVAudioSession.sharedInstance().outputVolume)
                                 } else {
-                                    dragMode = .seek
-                                    dragStartValue = engine.position
+                                    // 中间区域按主方向分流：竖着滑切集（抖音式），横着滑拖进度
+                                    let adx = abs(value.translation.width)
+                                    let ady = abs(value.translation.height)
+                                    if ady > adx * 1.15 {
+                                        dragMode = .episode
+                                    } else {
+                                        dragMode = .seek
+                                        dragStartValue = engine.position
+                                    }
                                 }
-                                showControls = true
+                                showControls = false
                             }
 
                             let dy = Double(value.translation.height)
                             let dx = Double(value.translation.width)
-                            let height = max(1, Double(geo.size.height))
 
                             switch dragMode {
                             case .brightness:
@@ -358,17 +408,40 @@ struct PlayerScreen: View {
                                 hudIcon = "speaker.wave.2.fill"
                             case .seek:
                                 let span = engine.duration > 0 ? engine.duration : 600
-                                let delta = dx / Double(geo.size.width) * span
+                                let delta = dx / Double(width) * span
                                 dragPreview = max(0, min(span, dragStartValue + delta))
                                 hudText = "\(HistoryEntry.timeText(dragPreview)) / \(HistoryEntry.timeText(engine.duration))"
                                 hudIcon = delta >= 0 ? "goforward" : "gobackward"
+                            case .episode:
+                                let idx = (store.playTarget?.episodeIndex ?? 0) + 1
+                                if dy < -12 {
+                                    hudText = "下一集 \(min(idx + 1, store.episodes.count))"
+                                    hudIcon = "chevron.up"
+                                } else if dy > 12 {
+                                    hudText = "上一集 \(max(idx - 1, 1))"
+                                    hudIcon = "chevron.down"
+                                } else {
+                                    hudText = nil
+                                    hudIcon = nil
+                                }
                             case .none:
                                 break
                             }
                         }
-                        .onEnded { _ in
-                            if dragMode == .seek {
+                        .onEnded { value in
+                            switch dragMode {
+                            case .seek:
                                 engine.seek(to: dragPreview)
+                            case .episode:
+                                // 用预测位移，甩一下就切，手感更接近短视频
+                                let dy = Double(value.predictedEndTranslation.height)
+                                if dy < -70 {
+                                    store.playNext()
+                                } else if dy > 70 {
+                                    store.playPrevious()
+                                }
+                            default:
+                                break
                             }
                             dragMode = .none
                             hudText = nil
@@ -494,9 +567,24 @@ struct PlayerScreen: View {
 
     private func attachCurrent() {
         guard let target = store.playTarget else { return }
-        engine.load(url: target.file, startAt: store.resumeSeconds, autoplay: true)
         updateNowPlaying()
         scheduleHide()
+
+        // 流式优先：只取头部就能起播，不必等整集下载
+        let vid = target.episodeId
+        let startAt = store.resumeSeconds
+        Task {
+            if let session = await store.makeStreamSession(vid: vid) {
+                await MainActor.run {
+                    engine.loadStream(session, startAt: startAt, autoplay: true)
+                }
+            } else {
+                // 流式失败退回本地已解密文件
+                await MainActor.run {
+                    engine.load(url: target.file, startAt: startAt, autoplay: true)
+                }
+            }
+        }
     }
 
     private func bindCommands() {

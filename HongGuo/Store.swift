@@ -42,7 +42,7 @@ final class AppStore: ObservableObject {
     @Published var playStatus: String?
     @Published var playTarget: PlayTarget?
     @Published var autoNext = true
-    @Published var quality: String = "best"
+    @Published var quality: String = "720p"
     @Published var message: String?
     @Published var bootState: String = "初始化…"
 
@@ -51,6 +51,16 @@ final class AppStore: ObservableObject {
 
     private var prepared: [String: URL] = [:]
     private var preparing: Set<String> = []
+    /// 下载专用会话。默认 shared 的连接数偏保守，预取多集时会排队。
+    private let downloadSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 120
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
     private var tempFiles: [URL] = []
     private let favKey = "hongguo.favorites.v1"
     private let hisKey = "hongguo.history.v1"
@@ -66,6 +76,7 @@ final class AppStore: ObservableObject {
         }
         loadFavorites()
         loadHistory()
+        Chain.shared.warmUpDecryptor()
     }
 
     // MARK: - 首页
@@ -346,7 +357,7 @@ final class AppStore: ObservableObject {
                 quality: quality,
                 definition: ""
             )
-            prefetchNext(after: episode, delay: 2.0)
+            prefetchNext(after: episode, delay: 0.6)
         } catch {
             playStatus = nil
             message = error.localizedDescription
@@ -410,12 +421,12 @@ final class AppStore: ObservableObject {
         defer { preparing.remove(episode.id) }
 
         playStatus = "正在取流第 \(episode.index + 1) 集…"
-        let info = try await Chain.shared.playback(vid: episode.id, quality: quality)
+        let info = try await Chain.shared.playback(vid: vid, quality: quality)
         guard let url = URL(string: info.url) else { throw HGError("直链非法") }
 
         let label = info.definition.isEmpty ? "" : "（\(info.definition)）"
         playStatus = "正在下载第 \(episode.index + 1) 集\(label)…"
-        let (data, response) = try await URLSession.shared.data(from: url)
+        let (data, response) = try await downloadSession.data(from: url)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200, !data.isEmpty else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             throw HGError("下载失败（HTTP \(code)）")
@@ -424,18 +435,29 @@ final class AppStore: ObservableObject {
         var output = data
         if !info.spadeA.isEmpty {
             playStatus = "正在解密…"
-            guard let plain = Chain.shared.decrypt(spadeBase64: info.spadeA, cipher: data) else {
+            // 走后台上下文，主线程不被占住，播放才不会一顿
+            guard let plain = await Chain.shared.decryptAsync(spadeBase64: info.spadeA, cipher: data) else {
                 throw HGError("解密失败（片源可能是 ver2 / AES-GCM）")
             }
             output = plain
         }
 
-        let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hg-\(episode.id).mp4")
+        let file = cacheDirectory.appendingPathComponent("hg-\(episode.id).mp4")
         try output.write(to: file, options: .atomic)
         prepared[episode.id] = file
         memorize(file)
         return file
+    }
+
+    /// 解密后的剧集落在 Caches，重启 App 后还能复用
+    private var cacheDirectory: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("episodes", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
     }
 
     private func prefetch(_ episode: Episode, delay: Double) {
@@ -448,16 +470,153 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// 一次预取后面两集：下一集要能秒切，再下一集兜底快速连点
     private func prefetchNext(after episode: Episode, delay: Double) {
         guard autoNext else { return }
-        guard let idx = episodes.firstIndex(where: { $0.id == episode.id }),
-              idx + 1 < episodes.count else { return }
-        prefetch(episodes[idx + 1], delay: delay)
+        guard let idx = episodes.firstIndex(where: { $0.id == episode.id }) else { return }
+        for offset in 1...2 {
+            let target = idx + offset
+            if target < episodes.count {
+                prefetch(episodes[target], delay: delay + Double(offset - 1) * 0.4)
+            }
+        }
+    }
+
+    // MARK: - 流式播放
+
+    /// 只取头部 512KB 就能起播：之后播到哪取到哪，不用等整集下载。
+    func makeStreamSession(vid: String) async -> StreamSession? {
+        do {
+            let info = try await Chain.shared.playback(vid: episode.id, quality: quality)
+            guard let url = URL(string: info.url), !info.spadeA.isEmpty else { return nil }
+
+            var req = URLRequest(url: url)
+            req.setValue("bytes=0-524287", forHTTPHeaderField: "Range")
+            req.timeoutInterval = 20
+            let (head, response) = try await downloadSession.data(for: req)
+            guard let http = response as? HTTPURLResponse, http.statusCode < 400 else { return nil }
+
+            var total = 0
+            if let cr = http.value(forHTTPHeaderField: "content-range"),
+               let slash = cr.lastIndex(of: "/") {
+                total = Int(cr[cr.index(after: slash)...]) ?? 0
+            }
+            if total <= 0 { total = head.count }
+
+            guard let info2 = Chain.shared.streamOpen(
+                head: head, fileLen: total, spadeBase64: info.spadeA, sid: vid
+            ) else {
+                return nil
+            }
+            return StreamSession(vid: vid, sourceURL: url, info: info2)
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - 沉浸流
+
+    /// 首页竖滑流：榜单里的每部剧取第 1 集
+    @Published var feedItems: [FeedItem] = []
+    @Published var feedLoading = false
+    @Published var feedIndex: Int = 0
+
+    private var feedPrepared: [String: URL] = [:]
+
+    /// 每条一个流式会话，滑动时直接换 player，不下载整集
+    @Published var feedSessions: [String: StreamSession] = [:]
+    private var feedSessionOrder: [String] = []
+
+    func loadFeed(force: Bool = false) async {
+        if !feedItems.isEmpty && !force { return }
+        if feedLoading { return }
+        feedLoading = true
+        defer { feedLoading = false }
+        do {
+            let rows = try await Chain.shared.rank("hot", limit: 12)
+            var items: [FeedItem] = []
+            for drama in rows {
+                let eps = try await Chain.shared.episodes(seriesId: drama.id)
+                if let first = eps.first {
+                    items.append(FeedItem(drama: drama, episode: first))
+                }
+                if items.count >= 8 { break }
+            }
+            feedItems = items
+            // 前三条立刻建会话，滑到就有画面
+            for i in 0..<min(3, items.count) {
+                ensureFeedSession(at: i)
+            }
+        } catch {
+            message = (error as? HGError)?.message ?? error.localizedDescription
+        }
+    }
+
+    /// 为第 index 条准备文件；不阻塞，结果进 feedPrepared
+    func prepareFeed(at index: Int) {
+        guard index >= 0, index < feedItems.count else { return }
+        let item = feedItems[index]
+        if feedPrepared[item.drama.id] != nil { return }
+        Task {
+            do {
+                let file = try await prepare(item.episode)
+                feedPrepared[item.drama.id] = file
+            } catch {
+                // 单条失败不影响整个流
+            }
+        }
+    }
+
+    func feedFile(_ item: FeedItem) -> URL? { feedPrepared[item.drama.id] }
+
+    /// 滑到某条时：为它和前后各一条建立流式会话（只取头部，很轻）
+    func feedDidShow(_ index: Int) {
+        feedIndex = index
+        ensureFeedSession(at: index)
+        ensureFeedSession(at: index + 1)
+        ensureFeedSession(at: index - 1)
+    }
+
+    func ensureFeedSession(at index: Int) {
+        guard index >= 0, index < feedItems.count else { return }
+        let item = feedItems[index]
+        if feedSessions[item.drama.id] != nil { return }
+        let vid = item.episode.id
+        Task {
+            if let session = await makeStreamSession(vid: vid) {
+                feedSessions[item.drama.id] = session
+                feedSessionOrder.append(item.drama.id)
+                trimFeedSessions()
+            }
+        }
+    }
+
+    func feedSession(_ item: FeedItem) -> StreamSession? {
+        feedSessions[item.drama.id]
+    }
+
+    private func trimFeedSessions() {
+        while feedSessionOrder.count > 4 {
+            let key = feedSessionOrder.removeFirst()
+            if let old = feedSessions[key] { old.tearDown() }
+            feedSessions[key] = nil
+        }
+    }
+
+    /// 从沉浸流点进详情
+    func openFromFeed(_ item: FeedItem) {
+        let drama = item.drama
+        openForFeed(drama)
+    }
+
+    private func openForFeed(_ drama: Drama) {
+        Task { await open(drama) }
     }
 
     private func memorize(_ file: URL) {
         if !tempFiles.contains(file) { tempFiles.append(file) }
-        while tempFiles.count > 6 {
+        // 缓存留 10 集，再多就删最旧的
+        while tempFiles.count > 10 {
             let old = tempFiles.removeFirst()
             try? FileManager.default.removeItem(at: old)
             prepared = prepared.filter { $0.value != old }

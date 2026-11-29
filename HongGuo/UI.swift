@@ -8,7 +8,7 @@ struct RootView: View {
 
     var body: some View {
         TabView {
-            HomeTab(store: store)
+            FeedScreen(store: store)
                 .tabItem { Label("推荐", systemImage: "flame.fill") }
             BrowseTab(store: store)
                 .tabItem { Label("分类", systemImage: "square.grid.2x2.fill") }

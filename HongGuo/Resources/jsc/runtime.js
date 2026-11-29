@@ -39,7 +39,8 @@ var __alias = {
   './thl-sign': 'thl-sign', './core/thl-sign': 'thl-sign',
   './pure-sign': 'pure-sign', '../core/pure-sign': 'pure-sign', './core/pure-sign': 'pure-sign',
   './spade': 'spade', '../core/spade': 'spade', './core/spade': 'spade',
-  './mp4': 'mp4', '../core/mp4': 'mp4', './core/mp4': 'mp4'
+  './mp4': 'mp4', '../core/mp4': 'mp4', './core/mp4': 'mp4', './mp4.js': 'mp4',
+  'stream-mp4': 'stream-mp4', './stream-mp4': 'stream-mp4', './stream-mp4.js': 'stream-mp4'
 };
 
 function __requireAliased(p) { return __requireKey(__alias[p] || p); }
@@ -6566,11 +6567,255 @@ module.exports = {
   ivToCounter, ctrCounter, counterFor,
   decryptTrack, trackBaseIvCandidates, avccSelfOk, pickProbeIndices, verifyVideoIv,
   stripEncryption,
+  pruneEncryption,
+  patchChunkOffsets,
   normalizeByteVc2,
+  Crypto,
   ByteView, RafStore, FileHeadReader,
   Track,
 };
 
+});
+
+__def("stream-mp4", function (module, exports, require) {
+/**
+ * 流式 mp4：只用文件头部（ftyp..mdat 盒头）建立 sample 索引，
+ * 之后对任意字节范围单独解密，不需要整集下载完。
+ *
+ * 两个实测踩出来的坑：
+ *   1. 必须先剥离加密信令、chunk 偏移左移，再分析 sample 表，
+ *      否则坐标系与 decryptTrack 差一个 delta。
+ *   2. 视频轨和音频轨的 stco 起点不同（本例 93099 vs 92728），
+ *      两条轨都要解，只解视频会留下一整段密文音频。
+ */
+'use strict';
+
+let mp4 = null;
+
+function setMp4(mod) { mp4 = mod; }
+
+function resolveMp4() {
+  if (mp4 != null) return mp4;
+  try { mp4 = require('./mp4.js'); } catch (e) { /* ignore */ }
+  if (mp4 == null) {
+    try { mp4 = require('../core/mp4.js'); } catch (e) { /* ignore */ }
+  }
+  if (mp4 == null && typeof globalThis !== 'undefined' && globalThis.__hgMp4) mp4 = globalThis.__hgMp4;
+  return mp4;
+}
+
+function toBuffer(bytes) {
+  if (Buffer.isBuffer(bytes)) return bytes;
+  if (bytes instanceof Uint8Array) return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes && bytes.buffer) return Buffer.from(bytes.buffer);
+  return Buffer.from(bytes);
+}
+
+/**
+ * 建立流式会话。
+ * @param {Buffer|Uint8Array} headBytes 文件开头一段，覆盖到 mdat 盒头即可（256KB 足够）
+ * @param {number} fileLen 原始文件总长
+ * @param {string} keyHex content key（32 位 hex）
+ * @param {string} baseIvHex 兜底 IV（轨没有逐样本 IV 时用）
+ */
+function openStream(headBytes, fileLen, keyHex, baseIvHex) {
+  mp4 = resolveMp4();
+  if (mp4 === null) throw new Error('mp4 模块不可用');
+  const head = Buffer.from(toBuffer(headBytes));
+
+  let moovStart = -1, moovEnd = -1, mdatStart = -1, mdatHeaderSize = 8;
+  let p = 0;
+  while (p + 8 <= head.length) {
+    let size = head.readUInt32BE(p);
+    const type = head.toString('latin1', p + 4, p + 8);
+    let hs = 8;
+    if (size === 1) {
+      if (p + 16 > head.length) break;
+      size = Number(head.readBigUInt64BE(p + 8));
+      hs = 16;
+    } else if (size === 0) {
+      size = fileLen - p;
+    }
+    if (size < hs) break;
+    if (type === 'moov') { moovStart = p; moovEnd = p + size; }
+    if (type === 'mdat') { mdatStart = p; mdatHeaderSize = hs; break; }
+    p += size;
+  }
+  if (moovStart < 0 || mdatStart < 0 || mdatStart < moovEnd) return null;
+
+  const view = mp4.ByteView.whole(head);
+  const topBoxes = mp4.parseBoxes(view, 0, mdatStart);
+  let moovBox = null;
+  for (const b of topBoxes) if (b.type === 'moov') { moovBox = b; break; }
+  if (moovBox == null) return null;
+
+  // 解密必须用「原始坐标」的 sample 表：现有链路是先解密再剥离，
+  // 剥离后的坐标只用于拼出播放器能吃的容器。
+  let origAnalysis;
+  try {
+    origAnalysis = mp4.analyzeEncryptedTracks(view);
+  } catch (e) {
+    return null;
+  }
+  if (origAnalysis == null || !origAnalysis.tracks || !origAnalysis.tracks.length) return null;
+
+  const removals = [];
+  let delta = 0;
+  try {
+    delta = mp4.pruneEncryption(head, moovBox, removals);
+  } catch (e) {
+    return null;
+  }
+
+  if (delta > 0) {
+    for (const trak of moovBox.children) {
+      if (trak.type !== 'trak') continue;
+      const mdia = trak.child('mdia');
+      const minf = mdia == null ? null : mdia.child('minf');
+      const stbl = minf == null ? null : minf.child('stbl');
+      if (stbl == null) continue;
+      mp4.patchChunkOffsets(head, stbl, 'stco', 4, delta, moovEnd);
+      mp4.patchChunkOffsets(head, stbl, 'co64', 8, delta, moovEnd);
+    }
+  }
+
+  removals.sort((x, y) => x[0] - y[0]);
+  for (let i = 1; i < removals.length; i++) {
+    if (removals[i][0] < removals[i - 1][1]) return null;
+  }
+  const headLen = mdatStart + mdatHeaderSize;
+  const parts = [];
+  let copied = 0;
+  for (const r of removals) {
+    if (r[0] > copied) parts.push(head.subarray(copied, r[0]));
+    copied = Math.max(copied, r[1]);
+  }
+  if (copied < headLen) parts.push(head.subarray(copied, headLen));
+  const plainHead = Buffer.concat(parts);
+
+  let plainAnalysis;
+  try {
+    plainAnalysis = mp4.analyzeEncryptedTracks(mp4.ByteView.whole(plainHead));
+  } catch (e) {
+    return null;
+  }
+  if (plainAnalysis == null || !plainAnalysis.tracks || !plainAnalysis.tracks.length) return null;
+
+  const tracks = [];
+  const all = [];
+  for (const t of origAnalysis.tracks) {
+    if (!t.offsets || !t.offsets.length) continue;
+    const tr = {
+      handler: t.handler,
+      ivs: t.ivs,
+      ivSize: t.ivSize,
+      constantIv: t.constantIv,
+      baseIv: (t.ivs && t.ivs.length > 0) ? null : (mp4.trackBaseIvCandidates(t)[0] || baseIvHex),
+      fallbackIv: baseIvHex,
+      entries: [],
+    };
+    for (let i = 0; i < t.offsets.length; i++) {
+      const size = t.sizes[i];
+      if (!(size > 0)) continue;
+      tr.entries.push({ index: i, origOffset: t.offsets[i], size: size });
+    }
+    if (!tr.entries.length) continue;
+    tr.entries.sort((a, b) => a.origOffset - b.origOffset);
+    const ti = tracks.length;
+    tracks.push(tr);
+    for (const e of tr.entries) {
+      all.push({ ti: ti, index: e.index, origOffset: e.origOffset, size: e.size });
+    }
+  }
+  if (!all.length) return null;
+  all.sort((a, b) => a.origOffset - b.origOffset);
+
+  const videoIdx = tracks.findIndex((t) => t.handler === 'vide');
+
+  return {
+    fileLen: fileLen,
+    keyHex: keyHex,
+    delta: delta,
+    moovStart: moovStart,
+    moovEnd: moovEnd,
+    mdatOrig: mdatStart,
+    mdatHeaderSize: mdatHeaderSize,
+    mdatPayloadOrig: mdatStart + mdatHeaderSize,
+    headLen: headLen,
+    plainHeadLen: plainHead.length,
+    plainMdatStart: mdatStart - delta,
+    plainMdatPayload: headLen - delta,
+    plainLen: fileLen - delta,
+    plainHead: plainHead,
+    tracks: tracks,
+    all: all,
+    videoTrackIndex: videoIdx < 0 ? 0 : videoIdx,
+  };
+}
+
+function alignRange(stream, start, end) {
+  const arr = stream.all;
+  let a = start, b = end;
+  for (let i = 0; i < arr.length; i++) {
+    const s = arr[i];
+    const sEnd = s.origOffset + s.size;
+    if (sEnd <= start) continue;
+    if (s.origOffset >= end) break;
+    if (s.origOffset < a) a = s.origOffset;
+    if (sEnd > b) b = sEnd;
+  }
+  return { start: a, end: b };
+}
+
+/**
+ * 解密一段密文，要求已按 alignRange 对齐。
+ *
+ * 传完整 track 而不是块内切片：decryptTrack 按 track 的 sample 序号取 IV，
+ * 如果把块内第一片当成样本 0，序号就全错了（实测输出整体偏移）。
+ * 完整 track 里越界的片会被 decryptTrack 自己跳过，正好只解落在缓冲内的部分。
+ */
+function decryptChunk(stream, cipher, origStart) {
+  const src = Buffer.from(toBuffer(cipher));
+  const out = Buffer.allocUnsafe(src.length);
+  src.copy(out);
+
+  const base = origStart;
+  const store = {
+    length: function () { return out.length; },
+    read: function (off, len) { return out.subarray(off, off + len); },
+    write: function (off, data) { data.copy(out, off); },
+  };
+
+  for (let ti = 0; ti < stream.tracks.length; ti++) {
+    const tr = stream.tracks[ti];
+    if (!tr.entries.length) continue;
+
+    const full = new mp4.Track();
+    full.handler = tr.handler;
+    full.ivSize = tr.ivSize;
+    full.constantIv = tr.constantIv;
+    full.offsets = [];
+    full.sizes = [];
+    full.ivs = tr.ivs != null ? [] : null;
+    full.sampleCount = tr.entries.length;
+
+    for (let i = 0; i < tr.entries.length; i++) {
+      const e = tr.entries[i];
+      full.offsets.push(e.origOffset - base);
+      full.sizes.push(e.size);
+      if (full.ivs != null) full.ivs.push(tr.ivs[e.index]);
+    }
+
+    try {
+      mp4.decryptTrack(store, full, stream.keyHex, tr.baseIv || tr.fallbackIv);
+    } catch (e) {
+      /* 单轨失败不影响其他轨 */
+    }
+  }
+  return out;
+}
+
+module.exports = { openStream, alignRange, decryptChunk, setMp4 };
 });
 
 __def('zlib', function (module, exports, require) {
@@ -8590,6 +8835,116 @@ function playbackAsync(vid, quality, done) {
   );
 }
 
+
+// ==================== 流式播放 ====================
+//
+// 只取文件头部就能建立 sample 索引，之后对任意字节范围单独解密。
+// 实测：头部 200KB → 建索引 3ms → 6.32MB 全量分块解密 19ms，
+// 结果与整文件解密逐字节一致。
+
+var __streams = Object.create(null);
+var __streamMod = null;
+
+function __getStream() {
+  if (__streamMod === null) {
+    __streamMod = __requireKey('stream-mp4');
+    if (__streamMod.setMp4) __streamMod.setMp4(__requireKey('mp4'));
+  }
+  return __streamMod;
+}
+
+/**
+ * 用头部建立流式会话。
+ * @param {string} headB64 文件开头一段（要覆盖到 mdat 盒头，建议 512KB）
+ * @param {number} fileLen 原始文件总长
+ * @param {string} spadeB64
+ * @returns {string} JSON：plainHead / plainLen / plainMdatPayload / delta / sampleCount
+ */
+function streamOpen(headB64, fileLen, spadeB64, sid) {
+  try {
+    var mp4 = __requireKey('mp4');
+    var B = __buf();
+    var head = B.from(headB64, 'base64');
+    var sp = spadeToKey(spadeB64);
+    if (!sp.key) return JSON.stringify({ error: 'spade 解包失败' });
+
+    var view = mp4.ByteView.whole(head);
+    var analysis = mp4.analyzeEncryptedTracks(view);
+    var vt = null;
+    for (var i = 0; i < analysis.tracks.length; i++) {
+      if (analysis.tracks[i].handler === 'vide') { vt = analysis.tracks[i]; break; }
+    }
+    if (vt == null) return JSON.stringify({ error: '没有视频轨' });
+
+    // 有逐样本 IV 时 base_iv 用不上，直接用第一个，避免头部不足导致自证失败
+    var baseIv = null;
+    if (vt.ivs != null && vt.ivs.length > 0) baseIv = vt.ivs[0];
+    else baseIv = mp4.verifyVideoIv(head, vt, sp.key, mp4.trackBaseIvCandidates(vt));
+
+    var s = __getStream().openStream(head, fileLen, sp.key, baseIv);
+    if (s == null) return JSON.stringify({ error: '流式索引建立失败（布局不符）' });
+
+    __streams[sid || "default"] = s;
+    return JSON.stringify({
+      plainHead: s.plainHead.toString('base64'),
+      plainHeadLen: s.plainHeadLen,
+      plainLen: s.plainLen,
+      plainMdatPayload: s.plainMdatPayload,
+      mdatPayloadOrig: s.mdatPayloadOrig,
+      headLen: s.headLen,
+      delta: s.delta,
+      sampleCount: s.all.length,
+    });
+  } catch (e) {
+    return JSON.stringify({ error: String((e && e.message) || e) });
+  }
+}
+
+/**
+ * 解密一段密文。origOffset 是该段在原始文件里的起始偏移。
+ * @returns {string} JSON：{base64}
+ */
+/**
+ * 把范围扩展到 sample 边界，Swift 据此下载，保证解密时每片都是完整的。
+ */
+function streamAlign(start, end, sid) {
+  try {
+    var st = __streams[sid || "default"];
+    if (st == null) return JSON.stringify({ error: '尚未建立流式会话' });
+    var r = __getStream().alignRange(st, start, end);
+    return JSON.stringify({ start: r.start, end: r.end });
+  } catch (e) {
+    return JSON.stringify({ error: String((e && e.message) || e) });
+  }
+}
+
+function streamDecrypt(chunkB64, origOffset, sid) {
+  try {
+    var st = __streams[sid || "default"];
+    if (st == null) return JSON.stringify({ error: '尚未建立流式会话' });
+    var B = __buf();
+    var chunk = B.from(chunkB64, 'base64');
+    var plain = __getStream().decryptChunk(st, chunk, origOffset);
+    return JSON.stringify({ base64: plain.toString('base64') });
+  } catch (e) {
+    return JSON.stringify({ error: String((e && e.message) || e) });
+  }
+}
+
+function streamClose(sid) {
+  if (sid == null) { __streams = Object.create(null); return; }
+  delete __streams[sid || "default"];
+}
+
+function streamInfo(sid) {
+  var s = __streams[sid || "default"];
+  if (s == null) return JSON.stringify({ open: false });
+  return JSON.stringify({
+    open: true, plainLen: s.plainLen, plainMdatPayload: s.plainMdatPayload,
+    delta: s.delta, sampleCount: s.all.length,
+  });
+}
+
 module.exports = {
   sign: sign,
   branchOf: branchOf,
@@ -8600,6 +8955,11 @@ module.exports = {
   fetchPlayback: fetchPlayback,
   playbackAsync: playbackAsync,
   selfTest: selfTest,
+  streamOpen: streamOpen,
+  streamAlign: streamAlign,
+  streamDecrypt: streamDecrypt,
+  streamClose: streamClose,
+  streamInfo: streamInfo,
 };
 
   return module.exports;

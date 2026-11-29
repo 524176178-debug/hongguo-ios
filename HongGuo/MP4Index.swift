@@ -24,6 +24,8 @@ struct MP4TrackIndex {
     var audioConfig: [UInt8] = []
     var sampleRate: Int = 44100
     var channels: Int = 2
+    /// 音频格式描述创建失败时的 OSStatus，用来定位「有画面没声音」到底断在哪
+    var formatStatus: OSStatus = noErr
 
     var offsets: [Int] = []
     var sizes: [Int] = []
@@ -51,7 +53,7 @@ struct MP4TrackIndex {
         }
     }
 
-    func makeFormatDescription() -> CMFormatDescription? {
+    mutating func makeFormatDescription() -> CMFormatDescription? {
         if isVideo {
             guard !parameterSets.isEmpty else { return nil }
 
@@ -142,6 +144,7 @@ struct MP4TrackIndex {
                     )
                 }
             }
+            formatStatus = status
             guard status == noErr, let made = out else { return nil }
             return made
         }

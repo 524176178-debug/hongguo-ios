@@ -387,6 +387,11 @@ final class SamplePlayer: ObservableObject {
         if audioAttached, audioNext == audioStartIndex, Date() > audioDeadline {
             detachAudio()
         }
+        // 渲染器自己报错就别留着了，顺便把原因写在画面上
+        if audioAttached, audioRenderer.status == .failed {
+            audioNote = "音频渲染器失败：\(audioRenderer.error?.localizedDescription ?? "未知")"
+            detachAudio()
+        }
         if layer.status == .failed {
             // 自愈要节流：重喂之后要等网络把关键帧取回来才会恢复，
             // 每 200ms 都 flush 一次反而永远等不到那一帧
@@ -474,7 +479,7 @@ final class SamplePlayer: ObservableObject {
             failed = "mp4 索引解析失败"
             return
         }
-        guard let v = index.video else {
+        guard var v = index.video else {
             failed = "没有视频轨"
             return
         }
@@ -517,20 +522,28 @@ final class SamplePlayer: ObservableObject {
         // 只有音频轨道、参数集、采样表三者齐全才挂 audioRenderer：
         // synchronizer 会等所有挂上去的 renderer 都有数据才推进时间轴，
         // 音频一旦取不到帧，画面就一帧都不显示 —— 之前那次全黑屏就是这个。
-        if let a = index.audio,
-           let aDesc = a.makeFormatDescription(),
-           let aInfo = session.info.audio {
-            audioTrack = a
-            audioDesc = aDesc
-            audioSource = makeSource(aInfo)
-            audioNext = previousSync(at: sampleIndex(at: startAt, track: a), track: a)
-            audioStartIndex = audioNext
-            audioDeadline = Date().addingTimeInterval(1.5)
-            if !audioAttached {
-                synchronizer.addRenderer(audioRenderer)
-                audioAttached = true
+        if var a = index.audio, let aInfo = session.info.audio {
+            if let aDesc = a.makeFormatDescription() {
+                audioTrack = a
+                audioDesc = aDesc
+                audioSource = makeSource(aInfo)
+                audioNext = previousSync(at: sampleIndex(at: startAt, track: a), track: a)
+                audioStartIndex = audioNext
+                audioDeadline = Date().addingTimeInterval(1.5)
+                if !audioAttached {
+                    audioRenderer.volume = 1.0
+                    audioRenderer.isMuted = false
+                    synchronizer.addRenderer(audioRenderer)
+                    audioAttached = true
+                }
+                audioNote = nil
+            } else {
+                audioTrack = nil
+                audioDesc = nil
+                audioSource = nil
+                detachAudio()
+                audioNote = "音频格式描述失败 status=\(a.formatStatus) asc=\(a.audioConfig.count)B"
             }
-            audioNote = nil
         } else {
             audioTrack = nil
             audioDesc = nil
@@ -539,12 +552,14 @@ final class SamplePlayer: ObservableObject {
             // 三环里断在哪一环，直接说出来，不用再靠猜
             if index.audio == nil {
                 audioNote = "音频索引缺失（moov 里没解出 soun 轨）"
-            } else if session.info.audio == nil {
-                audioNote = "音频采样表缺失（streamOpen 没返回 audio）"
             } else {
-                audioNote = "音频参数集解析失败（asc=\(index.audio?.audioConfig.count ?? 0)B）"
+                audioNote = "音频采样表缺失（streamOpen 没返回 audio）"
             }
         }
+
+        // 每次开播都确认音频会话是活的。从后台回来、或被别的 App 抢占之后，
+        // setActive(true) 的效果会失效，不重新激活就是「有画面、一点声都没有」。
+        try? AVAudioSession.sharedInstance().setActive(true)
 
         // 时间轴先停在起始位置：等音视频都喂进至少一帧再走。
         // 一开始就 setRate(1) 的话，synchronizer 会等没数据的 renderer，
@@ -755,6 +770,13 @@ final class SamplePlayer: ObservableObject {
     }
 
     private func enqueueVideo(_ plain: Data, index: Int, desc: CMFormatDescription, track: MP4TrackIndex) {
+        // 索引数组可能不等长：stts/stsz/stco/stss 各自解析，任何一个短了都会
+        // 让 track.pts[index] 越界 —— Swift 数组越界是直接崩溃，没法 catch。
+        // 分类页进去选某一集闪退，就是这么来的。
+        guard index >= 0,
+              index < track.pts.count,
+              index < track.durations.count,
+              index < track.dts.count else { return }
         guard let sample = makeSample(
             plain, desc: desc,
             pts: track.pts[index], duration: Int64(track.durations[index]),
@@ -773,6 +795,10 @@ final class SamplePlayer: ObservableObject {
     }
 
     private func enqueueAudio(_ plain: Data, index: Int, desc: CMFormatDescription, track: MP4TrackIndex) {
+        guard index >= 0,
+              index < track.pts.count,
+              index < track.durations.count,
+              index < track.dts.count else { return }
         guard let sample = makeSample(
             plain, desc: desc,
             pts: track.pts[index], duration: Int64(track.durations[index]),

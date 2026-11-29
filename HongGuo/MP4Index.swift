@@ -1,0 +1,529 @@
+import Foundation
+import CoreMedia
+import VideoToolbox
+
+/// 一条轨的完整索引：采样位置、大小、时间戳、关键帧标记、解码参数集。
+///
+/// 这里的 offset 都是「明文坐标」（plainHead 里的 stco 已经被 patchChunkOffsets
+/// 调整过），要取密文时再加上 StreamInit.delta 就是原始文件坐标。
+struct MP4TrackIndex {
+    let trackId: Int
+    let isVideo: Bool
+    let timescale: Int32
+    let width: Int
+    let height: Int
+
+    /// avcC 的 NAL 参数集（SPS/PPS）或 hvcC 的三组（VPS/SPS/PPS）
+    var parameterSets: [[UInt8]] = []
+    var isHEVC = false
+    var nalHeaderLength: Int32 = 4
+
+    /// mp4a 的 AudioSpecificConfig
+    var audioConfig: [UInt8] = []
+    var sampleRate: Int = 44100
+    var channels: Int = 2
+
+    var offsets: [Int] = []
+    var sizes: [Int] = []
+    var dts: [Int64] = []
+    var pts: [Int64] = []
+    var durations: [Int32] = []
+    var isSync: [Bool] = []
+
+    var count: Int { offsets.count }
+
+    /// 建 CMFormatDescription，喂给解码器用。失败返回 nil。
+    ///
+    /// 参数集指针必须在同一个 withUnsafeBufferPointer 里构造并传递：
+    /// 一旦把 baseAddress 存到闭包外面再用，那块内存可能已经失效。
+    func makeFormatDescription() -> CMFormatDescription? {
+        if isVideo {
+            guard !parameterSets.isEmpty else { return nil }
+
+            // 先把所有参数集拼成一段连续内存，再按偏移取指针
+            var flat: [UInt8] = []
+            var lens: [Int] = []
+            var offsets: [Int] = []
+            for s in parameterSets {
+                offsets.append(flat.count)
+                lens.append(s.count)
+                flat.append(contentsOf: s)
+            }
+
+            var desc: CMFormatDescription?
+            let status = flat.withUnsafeBufferPointer { buf -> OSStatus in
+                guard let base = buf.baseAddress else { return OSStatus(-1) }
+                var ptrs: [UnsafePointer<UInt8>] = offsets.map { base + $0 }
+                return ptrs.withUnsafeMutableBufferPointer { pp -> OSStatus in
+                    lens.withUnsafeMutableBufferPointer { ss -> OSStatus in
+                        if isHEVC {
+                            return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                                allocator: kCFAllocatorDefault,
+                                parameterSetCount: pp.count,
+                                parameterSetPointers: pp.baseAddress!,
+                                parameterSetSizes: ss.baseAddress!,
+                                nalUnitHeaderLength: nalHeaderLength,
+                                extensions: nil,
+                                formatDescriptionOut: &desc
+                            )
+                        } else {
+                            guard pp.count >= 2 else { return OSStatus(-1) }
+                            return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                                allocator: kCFAllocatorDefault,
+                                parameterSetCount: 2,
+                                parameterSetPointers: pp.baseAddress!,
+                                parameterSetSizes: ss.baseAddress!,
+                                nalUnitHeaderLength: nalHeaderLength,
+                                formatDescriptionOut: &desc
+                            )
+                        }
+                    }
+                }
+            }
+            return status == noErr ? desc : nil
+        } else {
+            guard !audioConfig.isEmpty else { return nil }
+            var desc: CMFormatDescription?
+            var asbd = AudioStreamBasicDescription()
+            asbd.mSampleRate = Float64(sampleRate)
+            asbd.mFormatID = kAudioFormatMPEG4AAC
+            asbd.mFormatFlags = 0
+            asbd.mBytesPerPacket = 0
+            asbd.mFramesPerPacket = 1024
+            asbd.mBytesPerFrame = 0
+            asbd.mChannelsPerFrame = UInt32(channels)
+            asbd.mBitsPerChannel = 0
+            asbd.mReserved = 0
+            let status = audioConfig.withUnsafeBufferPointer { cfg -> OSStatus in
+                AudioFormatDescriptionCreate(
+                    allocator: kCFAllocatorDefault,
+                    asbd: &asbd,
+                    layoutSize: 0,
+                    layout: nil,
+                    magicCookieSize: cfg.count,
+                    magicCookie: cfg.baseAddress,
+                    extensions: nil,
+                    formatDescriptionOut: &desc
+                )
+            }
+            return status == noErr ? desc : nil
+        }
+    }
+}
+
+/// 从 plainHead 里把 moov 拆开，得到视频轨和音频轨的完整索引。
+struct MP4Index {
+    var video: MP4TrackIndex?
+    var audio: MP4TrackIndex?
+
+    // MARK: - 盒子遍历
+
+    private struct Box {
+        let type: String
+        let start: Int      // 载荷起点
+        let end: Int        // 盒子末尾
+    }
+
+    private static func boxes(_ data: Data, _ from: Int, _ to: Int) -> [Box] {
+        var out: [Box] = []
+        var p = from
+        while p + 8 <= to {
+            let size32 = Int(data.be32(p))
+            let type = data.typeString(p + 4)
+            var header = 8
+            var size = size32
+            if size32 == 1 {
+                guard p + 16 <= to else { break }
+                size = Int(data.be64(p + 8))
+                header = 16
+            } else if size32 == 0 {
+                size = to - p
+            }
+            if size < header || p + size > to { break }
+            out.append(Box(type: type, start: p + header, end: p + size))
+            p += size
+        }
+        return out
+    }
+
+    private static func child(_ data: Data, _ parent: Box, _ type: String) -> Box? {
+        boxes(data, parent.start, parent.end).first { $0.type == type }
+    }
+
+    private static func children(_ data: Data, _ parent: Box, _ type: String) -> [Box] {
+        boxes(data, parent.start, parent.end).filter { $0.type == type }
+    }
+
+    // MARK: - 解析入口
+
+    static func parse(_ plainHead: Data) throws -> MP4Index {
+        var result = MP4Index()
+        let top = boxes(plainHead, 0, plainHead.count)
+        guard let moov = top.first(where: { $0.type == "moov" }) else {
+            throw MP4IndexError.badBox("没有 moov")
+        }
+        for trak in children(plainHead, moov, "trak") {
+            guard let mdia = child(plainHead, trak, "mdia"),
+                  let hdlr = child(plainHead, mdia, "hdlr"),
+                  let minf = child(plainHead, mdia, "minf"),
+                  let stbl = child(plainHead, minf, "stbl")
+            else { continue }
+
+            let handler = plainHead.typeString(hdlr.start + 8)
+            let isVideo = handler == "vide"
+            let isAudio = handler == "soun"
+            guard isVideo || isAudio else { continue }
+
+            // mdhd 载荷：version/flags(4) creation(4) modification(4) timescale(4)
+            var timescale: Int32 = 90000
+            if let mdhd = child(plainHead, mdia, "mdhd") {
+                var base = mdhd.start + 4
+                let version = plainHead.byte(mdhd.start)
+                if version == 1 { base += 16 } else { base += 8 }
+                let ts = Int32(bitPattern: plainHead.be32(base))
+                if ts > 0 { timescale = ts }
+            }
+
+            var track = MP4TrackIndex(
+                trackId: 0, isVideo: isVideo, timescale: timescale,
+                width: 0, height: 0
+            )
+            // tkhd 载荷里 trackID 在 version/flags(4) + creation(4) + modification(4) 之后
+            if let tkhd = child(plainHead, trak, "tkhd") {
+                var base = tkhd.start + 4
+                let version = plainHead.byte(tkhd.start)
+                if version == 1 { base += 16 } else { base += 8 }
+                track.trackId = Int(plainHead.be32(base))
+            }
+
+            try readSampleTable(plainHead, stbl, into: &track)
+
+            if isVideo {
+                if result.video == nil { result.video = track }
+            } else {
+                if result.audio == nil { result.audio = track }
+            }
+        }
+        guard result.video != nil || result.audio != nil else {
+            throw MP4IndexError.noTrack
+        }
+        return result
+    }
+
+    // MARK: - stbl
+
+    private static func readSampleTable(_ data: Data, _ stbl: Box, into track: inout MP4TrackIndex) throws {
+        // ---- stsd：解码参数 ----
+        if let stsd = child(data, stbl, "stsd") {
+            readSampleDescription(data, stsd, into: &track)
+        }
+
+        // ---- stsz：每个采样大小 ----
+        if let stsz = child(data, stbl, "stsz") {
+            let constant = Int(data.be32(stsz.start + 4))
+            let count = Int(data.be32(stsz.start + 8))
+            if constant != 0 {
+                track.sizes = Array(repeating: constant, count: count)
+            } else {
+                var sizes: [Int] = []
+                sizes.reserveCapacity(count)
+                var p = stsz.start + 12
+                for _ in 0..<count {
+                    guard p + 4 <= stsz.end else { break }
+                    sizes.append(Int(data.be32(p)))
+                    p += 4
+                }
+                track.sizes = sizes
+            }
+        }
+
+        // ---- stsc + stco/co64：每个采样的文件偏移 ----
+        var chunkOffsets: [Int] = []
+        if let stco = child(data, stbl, "stco") {
+            let n = Int(data.be32(stco.start + 4))
+            var p = stco.start + 8
+            for _ in 0..<n {
+                guard p + 4 <= stco.end else { break }
+                chunkOffsets.append(Int(data.be32(p)))
+                p += 4
+            }
+        } else if let co64 = child(data, stbl, "co64") {
+            let n = Int(data.be32(co64.start + 4))
+            var p = co64.start + 8
+            for _ in 0..<n {
+                guard p + 8 <= co64.end else { break }
+                chunkOffsets.append(Int(data.be64(p)))
+                p += 8
+            }
+        }
+
+        if let stsc = child(data, stbl, "stsc"), !chunkOffsets.isEmpty {
+            let n = Int(data.be32(stsc.start + 4))
+            var entries: [(first: Int, per: Int)] = []
+            var p = stsc.start + 8
+            for _ in 0..<n {
+                guard p + 12 <= stsc.end else { break }
+                let first = Int(data.be32(p))
+                let per = Int(data.be32(p + 4))
+                entries.append((first, per))
+                p += 12
+            }
+
+            var offsets: [Int] = []
+            offsets.reserveCapacity(track.sizes.count)
+            var sampleIndex = 0
+            for (i, base) in chunkOffsets.enumerated() {
+                let chunkNo = i + 1
+                var per = entries.first?.per ?? 1
+                for e in entries where e.first <= chunkNo { per = e.per }
+                var cursor = base
+                for _ in 0..<per {
+                    guard sampleIndex < track.sizes.count else { break }
+                    offsets.append(cursor)
+                    cursor += track.sizes[sampleIndex]
+                    sampleIndex += 1
+                }
+                if sampleIndex >= track.sizes.count { break }
+            }
+            track.offsets = offsets
+        }
+
+        // ---- stts：DTS 与每帧时长 ----
+        if let stts = child(data, stbl, "stts") {
+            let n = Int(data.be32(stts.start + 4))
+            var p = stts.start + 8
+            var dts: [Int64] = []
+            var durations: [Int32] = []
+            var clock: Int64 = 0
+            for _ in 0..<n {
+                guard p + 8 <= stts.end else { break }
+                let count = Int(data.be32(p))
+                let delta = Int32(bitPattern: data.be32(p + 4))
+                for _ in 0..<count {
+                    dts.append(clock)
+                    durations.append(delta)
+                    clock += Int64(delta)
+                }
+                p += 8
+            }
+            track.dts = dts
+            track.durations = durations
+        }
+
+        // ---- ctts：PTS = DTS + 偏移（有 B 帧时才有）----
+        track.pts = track.dts
+        if let ctts = child(data, stbl, "ctts") {
+            let n = Int(data.be32(ctts.start + 4))
+            var p = ctts.start + 8
+            var pts = track.dts
+            var idx = 0
+            for _ in 0..<n {
+                guard p + 8 <= ctts.end else { break }
+                let count = Int(data.be32(p))
+                let offset = Int32(bitPattern: data.be32(p + 4))
+                for _ in 0..<count {
+                    if idx < pts.count {
+                        pts[idx] = track.dts[idx] + Int64(offset)
+                    }
+                    idx += 1
+                }
+                p += 8
+            }
+            track.pts = pts
+        }
+
+        // ---- stss：关键帧编号（1 基）。没有这个盒子说明全是关键帧 ----
+        if let stss = child(data, stbl, "stss") {
+            let n = Int(data.be32(stss.start + 4))
+            var flags = Array(repeating: false, count: track.count)
+            var p = stss.start + 8
+            for _ in 0..<n {
+                guard p + 4 <= stss.end else { break }
+                let no = Int(data.be32(p))
+                if no >= 1 && no <= flags.count { flags[no - 1] = true }
+                p += 4
+            }
+            track.isSync = flags
+        } else {
+            track.isSync = Array(repeating: true, count: track.count)
+        }
+    }
+
+    // MARK: - stsd
+
+    private static func readSampleDescription(_ data: Data, _ stsd: Box, into track: inout MP4TrackIndex) {
+        // stsd 载荷：[version/flags 4][entry_count 4][entry...]
+        let entryStart = stsd.start + 8
+        guard entryStart + 8 <= stsd.end else { return }
+        let entrySize = Int(data.be32(entryStart))
+        let entryEnd = min(entryStart + entrySize, stsd.end)
+        let format = data.typeString(entryStart + 4)
+
+        if track.isVideo {
+            // VisualSampleEntry: 8(header) + 70 固定字段，子盒子从 +86 开始
+            track.width = Int(data.be16(entryStart + 8 + 24))
+            track.height = Int(data.be16(entryStart + 8 + 26))
+            if let cfg = boxes(data, entryStart + 8 + 70, entryEnd).first(where: {
+                $0.type == "avcC" || $0.type == "hvcC"
+            }) {
+                if cfg.type == "avcC" {
+                    readAVCC(data, cfg, into: &track)
+                } else {
+                    readHVCC(data, cfg, into: &track)
+                }
+            }
+        } else if format == "mp4a" {
+            // AudioSampleEntry: 8(header) + 20 固定字段，子盒子从 +28 开始
+            let channels = Int(data.be16(entryStart + 8 + 16))
+            let rate = Int(data.be32(entryStart + 8 + 24)) >> 16
+            track.channels = channels > 0 ? channels : 2
+            track.sampleRate = rate > 0 ? rate : 44100
+            if let esds = boxes(data, entryStart + 8 + 28, entryEnd).first(where: { $0.type == "esds" }) {
+                readESDS(data, esds, into: &track)
+            }
+        }
+    }
+
+    /// avcC：version(1) profile(1) compat(1) level(1) lenSize(1) numSPS(1) ...
+    private static func readAVCC(_ data: Data, _ box: Box, into track: inout MP4TrackIndex) {
+        guard box.start + 6 <= box.end else { return }
+        let lengthSize = Int32(data.byte(box.start + 4) & 0x03) + 1
+        track.nalHeaderLength = lengthSize
+        track.isHEVC = false
+
+        var p = box.start + 5
+        guard p < box.end else { return }
+        let numSPS = Int(data.byte(p) & 0x1F)
+        p += 1
+        var sets: [[UInt8]] = []
+        for _ in 0..<numSPS {
+            guard p + 2 <= box.end else { break }
+            let len = Int(data.be16(p))
+            p += 2
+            guard p + len <= box.end else { break }
+            sets.append([UInt8](data[p..<(p + len)]))
+            p += len
+        }
+        guard p < box.end else { return }
+        let numPPS = Int(data.byte(p))
+        p += 1
+        for _ in 0..<numPPS {
+            guard p + 2 <= box.end else { break }
+            let len = Int(data.be16(p))
+            p += 2
+            guard p + len <= box.end else { break }
+            sets.append([UInt8](data[p..<(p + len)]))
+            p += len
+        }
+        track.parameterSets = sets
+    }
+
+    /// hvcC：结构与 avcC 不同，三组数组（VPS/SPS/PPS）
+    private static func readHVCC(_ data: Data, _ box: Box, into track: inout MP4TrackIndex) {
+        guard box.start + 23 <= box.end else { return }
+        let lengthSize = Int32(data.byte(box.start + 21) & 0x03) + 1
+        track.nalHeaderLength = lengthSize
+        track.isHEVC = true
+
+        var p = box.start + 22
+        guard p < box.end else { return }
+        let numArrays = Int(data.byte(p))
+        p += 1
+        var sets: [[UInt8]] = []
+        for _ in 0..<numArrays {
+            guard p + 3 <= box.end else { break }
+            let numNalus = Int(data.be16(p + 1))
+            p += 3
+            for _ in 0..<numNalus {
+                guard p + 2 <= box.end else { break }
+                let len = Int(data.be16(p))
+                p += 2
+                guard p + len <= box.end else { break }
+                sets.append([UInt8](data[p..<(p + len)]))
+                p += len
+            }
+        }
+        track.parameterSets = sets
+    }
+
+    /// esds：一路 TLV，找到 DecoderSpecificInfo（tag 0x05）就是 AudioSpecificConfig
+    private static func readESDS(_ data: Data, _ box: Box, into track: inout MP4TrackIndex) {
+        var p = box.start + 4
+        let end = box.end
+        while p < end {
+            let tag = data.byte(p)
+            p += 1
+            // 描述符长度是 7 位一段，最多 4 段
+            var len = 0
+            for _ in 0..<4 {
+                guard p < end else { return }
+                let b = data.byte(p)
+                p += 1
+                len = (len << 7) | Int(b & 0x7F)
+                if b & 0x80 == 0 { break }
+            }
+            if tag == 0x05 {
+                guard p + len <= end, len > 0 else { return }
+                track.audioConfig = [UInt8](data[p..<(p + len)])
+                return
+            }
+            if tag == 0x03 {
+                // ES_Descriptor 有 3 字节固定头，跳过再继续找子描述符
+                p += min(3, len)
+                continue
+            }
+            p += len
+        }
+    }
+}
+
+enum MP4IndexError: Error, LocalizedError {
+    case badBox(String)
+    case noTrack
+
+    var errorDescription: String? {
+        switch self {
+        case .badBox(let s): return "mp4 结构异常：\(s)"
+        case .noTrack: return "mp4 里没有可用的轨"
+        }
+    }
+}
+
+// MARK: - 读写小工具
+
+extension Data {
+    func byte(_ i: Int) -> UInt8 {
+        guard i >= 0, i < count else { return 0 }
+        return self[index(startIndex, offsetBy: i)]
+    }
+
+    func be16(_ i: Int) -> UInt16 {
+        (UInt16(byte(i)) << 8) | UInt16(byte(i + 1))
+    }
+
+    func be32(_ i: Int) -> UInt32 {
+        (UInt32(byte(i)) << 24) | (UInt32(byte(i + 1)) << 16)
+            | (UInt32(byte(i + 2)) << 8) | UInt32(byte(i + 3))
+    }
+
+    func be64(_ i: Int) -> UInt64 {
+        (UInt64(be32(i)) << 32) | UInt64(be32(i + 4))
+    }
+
+    func typeString(_ i: Int) -> String {
+        guard i + 4 <= count else { return "" }
+        var s = ""
+        for k in 0..<4 {
+            let c = byte(i + k)
+            s.append(Character(UnicodeScalar(c)))
+        }
+        return s
+    }
+}
+
+extension Int32 {
+    /// mdhd 有时读不到，给个兜底
+    func nonzeroOr(_ fallback: Int32) -> Int32 {
+        self > 0 ? self : fallback
+    }
+}

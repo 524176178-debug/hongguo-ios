@@ -87,6 +87,9 @@ struct FeedScreen: View {
         }
         .task {
             await store.loadFeed()
+            // 首屏不会触发 onChange，必须主动通知一次，
+            // 否则 index=0 这一条永远拿不到流式会话，只剩封面
+            store.feedDidShow(index)
         }
         .onChange(of: index) { newValue in
             store.feedDidShow(newValue)
@@ -100,20 +103,13 @@ private struct FeedCard: View {
     let item: FeedItem
     let isActive: Bool
 
-    @StateObject private var engine = PlayerEngine()
-    @State private var loading = true
+    @StateObject private var engine = SamplePlayer()
 
     var body: some View {
         ZStack {
-            if store.feedSession(item) != nil, engine.duration > 0 {
-                VideoSurface(player: engine.player) { _ in }
+            if store.feedSession(item) != nil {
+                SampleVideoSurface(layer: engine.layer)
                     .ignoresSafeArea()
-            } else if store.feedSession(item) != nil {
-                VideoSurface(player: engine.player) { _ in }
-                    .ignoresSafeArea()
-                ProgressView()
-                    .progressViewStyle(.circular)
-                    .tint(.white)
             } else {
                 // 还没准备好：先显示封面，不让屏幕空着
                 RemoteImage(url: item.drama.cover)
@@ -190,8 +186,10 @@ private struct FeedCard: View {
     private func activate() {
         guard isActive else { return }
         guard let session = store.feedSession(item) else { return }
-        if engine.duration <= 0 || !engine.isPlaying {
-            engine.loadStream(session, startAt: 0, autoplay: true)
+        if engine.duration <= 0 {
+            engine.load(session: session, startAt: 0)
+        } else {
+            engine.play()
         }
     }
 }

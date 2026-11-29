@@ -342,26 +342,29 @@ final class AppStore: ObservableObject {
     }
 
     private func startPlayback(drama: Drama, episode: Episode, resume: Double) async {
-        do {
-            let file = try await prepare(episode)
-            playStatus = nil
-            resumeSeconds = resume
-            playTarget = PlayTarget(
-                dramaId: drama.id,
-                dramaTitle: drama.title,
-                cover: drama.cover,
-                episodeId: episode.id,
-                episodeIndex: episode.index,
-                episodeCount: episodes.count,
-                file: file,
-                quality: quality,
-                definition: ""
-            )
-            prefetchNext(after: episode, delay: 0.6)
-        } catch {
-            playStatus = nil
-            message = error.localizedDescription
-        }
+        // 不再先下载整集：直接进播放页，边看边取
+        let placeholder = URL(string: "hgstream://\(episode.id).mp4")
+            ?? URL(fileURLWithPath: "/dev/null")
+        playStatus = nil
+        resumeSeconds = resume
+        playTarget = PlayTarget(
+            dramaId: drama.id,
+            dramaTitle: drama.title,
+            cover: drama.cover,
+            episodeId: episode.id,
+            episodeIndex: episode.index,
+            episodeCount: episodes.count,
+            file: placeholder,
+            quality: quality,
+            definition: ""
+        )
+        prefetchNext(after: episode, delay: 0)
+    }
+
+    /// 流式建不起来时的兜底：走整集下载（正常路径不该走到这里）
+    func fallbackFile(vid: String) async -> URL? {
+        guard let ep = episodes.first(where: { $0.id == vid }) else { return nil }
+        return try? await prepare(ep)
     }
 
     /// 换清晰度：清掉这一集的缓存再取
@@ -474,10 +477,16 @@ final class AppStore: ObservableObject {
     private func prefetchNext(after episode: Episode, delay: Double) {
         guard autoNext else { return }
         guard let idx = episodes.firstIndex(where: { $0.id == episode.id }) else { return }
+        // 预热的是会话索引，不是整集文件：只多取 512KB 头部
         for offset in 1...2 {
             let target = idx + offset
-            if target < episodes.count {
-                prefetch(episodes[target], delay: delay + Double(offset - 1) * 0.4)
+            guard target < episodes.count else { break }
+            let vid = episodes[target].id
+            Task {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                }
+                _ = await makeStreamSession(vid: vid)
             }
         }
     }
@@ -486,13 +495,25 @@ final class AppStore: ObservableObject {
 
     /// 只取头部 512KB 就能起播：之后播到哪取到哪，不用等整集下载。
     func makeStreamSession(vid: String) async -> StreamSession? {
+        // 会话复用：同一集第二次进来直接命中，不再走签名和索引
+        if let cached = sessionCache[vid] { return cached }
+        if building.contains(vid) {
+            for _ in 0..<80 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                if let cached = sessionCache[vid] { return cached }
+            }
+            return nil
+        }
+        building.insert(vid)
+        defer { building.remove(vid) }
+
         do {
             let info = try await Chain.shared.playback(vid: vid, quality: quality)
             guard let url = URL(string: info.url), !info.spadeA.isEmpty else { return nil }
 
             var req = URLRequest(url: url)
             req.setValue("bytes=0-524287", forHTTPHeaderField: "Range")
-            req.timeoutInterval = 20
+            req.timeoutInterval = 15
             let (head, response) = try await downloadSession.data(for: req)
             guard let http = response as? HTTPURLResponse, http.statusCode < 400 else { return nil }
 
@@ -503,14 +524,26 @@ final class AppStore: ObservableObject {
             }
             if total <= 0 { total = head.count }
 
-            guard let info2 = Chain.shared.streamOpen(
+            guard let parsed = await Chain.shared.streamOpenAsync(
                 head: head, fileLen: total, spadeBase64: info.spadeA, sid: vid
-            ) else {
-                return nil
-            }
-            return StreamSession(vid: vid, sourceURL: url, info: info2)
+            ) else { return nil }
+
+            let session = StreamSession(vid: vid, sourceURL: url, info: parsed)
+            sessionCache[vid] = session
+            sessionOrder.append(vid)
+            trimSessions()
+            return session
         } catch {
             return nil
+        }
+    }
+
+    /// 只留最近几个，避免几十个解密会话占内存
+    private func trimSessions() {
+        while sessionOrder.count > 6 {
+            let old = sessionOrder.removeFirst()
+            sessionCache[old]?.tearDown()
+            sessionCache[old] = nil
         }
     }
 
@@ -525,6 +558,10 @@ final class AppStore: ObservableObject {
 
     /// 每条一个流式会话，滑动时直接换 player，不下载整集
     @Published var feedSessions: [String: StreamSession] = [:]
+    /// 解密会话池：建好就留着，同一集再进直接命中，不再签名/索引/解密
+    private var sessionCache: [String: StreamSession] = [:]
+    private var sessionOrder: [String] = []
+    private var building: Set<String> = []
     private var feedSessionOrder: [String] = []
 
     func loadFeed(force: Bool = false) async {
@@ -572,9 +609,11 @@ final class AppStore: ObservableObject {
     /// 滑到某条时：为它和前后各一条建立流式会话（只取头部，很轻）
     func feedDidShow(_ index: Int) {
         feedIndex = index
+        // 当前 + 前后各一 + 再下一条：抖音也是这个量级
         ensureFeedSession(at: index)
         ensureFeedSession(at: index + 1)
         ensureFeedSession(at: index - 1)
+        ensureFeedSession(at: index + 2)
     }
 
     func ensureFeedSession(at index: Int) {
@@ -592,13 +631,14 @@ final class AppStore: ObservableObject {
     }
 
     func feedSession(_ item: FeedItem) -> StreamSession? {
-        feedSessions[item.drama.id]
+        sessionCache[item.drama.id] ?? sessionCache[item.episode.id]
     }
 
     private func trimFeedSessions() {
+        // 只从视图字典里摘掉，不销毁会话 —— 生命周期归 sessionCache 管，
+        // 否则滑回来的时候命中的是一个已经关掉的会话
         while feedSessionOrder.count > 4 {
             let key = feedSessionOrder.removeFirst()
-            if let old = feedSessions[key] { old.tearDown() }
             feedSessions[key] = nil
         }
     }

@@ -340,6 +340,55 @@ final class Chain {
 
         // MARK: - 流式（在 ResourceLoader 的后台队列里同步调用）
 
+        /// JS 侧 stream* 返回的是 JSON.stringify 的结果，不是 JSObject，
+        /// 必须当字符串解析。toDictionary() 在这里永远拿不到东西。
+        private func jsonDict(_ value: JSValue?) -> [String: Any]? {
+            guard let value = value, !value.isUndefined, !value.isNull,
+                  let text = value.toString(),
+                  let data = text.data(using: .utf8) else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+
+        /// 十六进制字符串转字节。奇数长度或非法字符返回空。
+        private func hexBytes(_ s: String) -> [UInt8] {
+            let chars = Array(s.utf8)
+            guard chars.count % 2 == 0 else { return [] }
+            var out = [UInt8]()
+            out.reserveCapacity(chars.count / 2)
+            var i = 0
+            while i + 1 < chars.count {
+                func nibble(_ c: UInt8) -> UInt8? {
+                    switch c {
+                    case 0x30...0x39: return c - 0x30
+                    case 0x41...0x46: return c - 0x41 + 10
+                    case 0x61...0x66: return c - 0x61 + 10
+                    default: return nil
+                    }
+                }
+                guard let hi = nibble(chars[i]), let lo = nibble(chars[i + 1]) else { return [] }
+                out.append((hi << 4) | lo)
+                i += 2
+            }
+            return out
+        }
+
+        /// 把 JS 送来的 track 字典拆成采样表
+        private func trackInit(_ dict: Any?) -> StreamTrackInit? {
+            guard let d = dict as? [String: Any] else { return nil }
+            let ivWidth = (d["ivWidth"] as? NSNumber)?.intValue ?? 16
+            let offs = (d["off"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue } ?? []
+            let sizes = (d["sz"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue } ?? []
+            guard !offs.isEmpty, offs.count == sizes.count else { return nil }
+            return StreamTrackInit(
+                handler: d["handler"] as? String ?? "",
+                ivWidth: ivWidth / 2,
+                baseIv: d["baseIv"] as? String ?? "",
+                offsets: offs,
+                sizes: sizes,
+                ivs: hexBytes(d["ivs"] as? String ?? "")
+            )
+        }
+
         func streamOpenSync(head: Data, fileLen: Int, spadeA: String, sid: String) -> StreamInit? {
             var out: StreamInit?
             queue.sync {
@@ -349,13 +398,13 @@ final class Chain {
                       let rt = ctx.objectForKeyedSubscript("HongGuoRuntime"),
                       let fn = rt.objectForKeyedSubscript("streamOpen") else { return }
                 guard let res = fn.call(withArguments: [head.base64EncodedString(), fileLen, spadeA, sid]),
-                      let dict = res.toDictionary() as? [String: Any],
+                      let dict = jsonDict(res),
                       dict["error"] == nil else { return }
                 guard let headB64 = dict["plainHead"] as? String,
                       let plainHead = Data(base64Encoded: headB64),
                       let count = dict["sampleCount"] as? NSNumber,
                       count.intValue > 0 else { return }
-                out = StreamInit(
+                var parsed = StreamInit(
                     vid: sid,
                     plainHead: plainHead,
                     plainHeadLen: (dict["plainHeadLen"] as? NSNumber)?.intValue ?? plainHead.count,
@@ -365,6 +414,10 @@ final class Chain {
                     delta: (dict["delta"] as? NSNumber)?.intValue ?? 0,
                     sampleCount: count.intValue
                 )
+                parsed.keyBytes = hexBytes(dict["keyHex"] as? String ?? "")
+                parsed.video = trackInit(dict["video"])
+                parsed.audio = trackInit(dict["audio"])
+                out = parsed
             }
             return out
         }
@@ -378,7 +431,7 @@ final class Chain {
                       let rt = ctx.objectForKeyedSubscript("HongGuoRuntime"),
                       let fn = rt.objectForKeyedSubscript("streamAlign") else { return }
                 guard let res = fn.call(withArguments: [start, end, sid]),
-                      let dict = res.toDictionary() as? [String: Any],
+                      let dict = jsonDict(res),
                       dict["error"] == nil,
                       let a = dict["start"] as? NSNumber,
                       let b = dict["end"] as? NSNumber else { return }
@@ -396,7 +449,7 @@ final class Chain {
                       let rt = ctx.objectForKeyedSubscript("HongGuoRuntime"),
                       let fn = rt.objectForKeyedSubscript("streamDecrypt") else { return }
                 guard let res = fn.call(withArguments: [chunk.base64EncodedString(), origOffset, sid]),
-                      let dict = res.toDictionary() as? [String: Any],
+                      let dict = jsonDict(res),
                       dict["error"] == nil,
                       let text = dict["base64"] as? String else { return }
                 out = Data(base64Encoded: text)
@@ -434,6 +487,17 @@ final class Chain {
     // MARK: - 流式播放
 
     /// 用文件头部建立流式会话：之后可以按任意范围解密，不必等整集下载完。
+    /// 后台线程版：首次 evaluateScript 有几百毫秒，绝不能压在主线程上
+    func streamOpenAsync(head: Data, fileLen: Int, spadeBase64: String, sid: String) async -> StreamInit? {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: self.streamOpen(
+                    head: head, fileLen: fileLen, spadeBase64: spadeBase64, sid: sid
+                ))
+            }
+        }
+    }
+
     func streamOpen(head: Data, fileLen: Int, spadeBase64: String, sid: String) -> StreamInit? {
         decryptWorker.streamOpenSync(head: head, fileLen: fileLen, spadeA: spadeBase64, sid: sid)
     }
@@ -462,6 +526,24 @@ final class Chain {
     }
 }
 
+/// 一条轨的采样表与逐帧 IV，全部交给 Swift 自己解密用。
+struct StreamTrackInit {
+    let handler: String
+    let ivWidth: Int          // 每帧 IV 的字节数（8 或 16）
+    let baseIv: String
+    let offsets: [Int]        // 原始文件坐标
+    let sizes: [Int]
+    /// 扁平存放：第 i 帧的 IV 是 ivs[i*ivWidth ..< (i+1)*ivWidth]
+    let ivs: [UInt8]
+
+    var count: Int { offsets.count }
+
+    func iv(at index: Int) -> [UInt8]? {
+        guard ivWidth > 0, index >= 0, (index + 1) * ivWidth <= ivs.count else { return nil }
+        return Array(ivs[(index * ivWidth)..<((index + 1) * ivWidth)])
+    }
+}
+
 /// 一次流式会话的元信息（由 JS 侧建立索引后返回）
 struct StreamInit {
     let vid: String
@@ -472,4 +554,9 @@ struct StreamInit {
     let origMdatPayload: Int   // 原始文件里 mdat 负载起点
     let delta: Int             // 原始 → 明文 的偏移差
     let sampleCount: Int
+
+    /// 解密材料：有了这些，Swift 可以完全绕开 JS 桥自己解
+    var keyBytes: [UInt8] = []
+    var video: StreamTrackInit?
+    var audio: StreamTrackInit?
 }

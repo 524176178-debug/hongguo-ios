@@ -33,6 +33,11 @@ final class PlayerEngine: ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
 
+        // 关键：默认 true 时 AVPlayer 会攒够缓冲才起播，
+        // 关掉之后头部一到就出画面，切集不再有「等一秒黑屏」
+        player.automaticallyWaitsToMinimizeStalling = false
+        player.actionAtItemEnd = .pause
+
         // queue 传 .main，回调里再 hop 一次，避免跨 actor 直接访问
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
@@ -86,8 +91,21 @@ final class PlayerEngine: ObservableObject {
 
     /// 流式播放：AVPlayer 从资源加载器现取现解，不必等整集下载完
     func loadStream(_ session: StreamSession, startAt: Double, autoplay: Bool) {
+        // 同一个会话已经在播/已装载：不重建 AVPlayerItem，
+        // 重建会重新解析 moov、重新等首帧，白白丢掉一两百毫秒
+        if streamSession?.vid == session.vid,
+           let item = player.currentItem,
+           item.status == .readyToPlay {
+            streamSession = session
+            if autoplay { player.play() }
+            return
+        }
+
         streamSession = session
         let item = AVPlayerItem(asset: session.asset)
+        // 0 表示只要有数据就播，不等预缓冲
+        item.preferredForwardBufferDuration = 0
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         player.replaceCurrentItem(with: item)
         duration = 0
         position = 0
@@ -578,10 +596,10 @@ struct PlayerScreen: View {
                 await MainActor.run {
                     engine.loadStream(session, startAt: startAt, autoplay: true)
                 }
-            } else {
-                // 流式失败退回本地已解密文件
+            } else if let file = await store.fallbackFile(vid: vid) {
+                // 流式真的建不起来，才退回整集下载
                 await MainActor.run {
-                    engine.load(url: target.file, startAt: startAt, autoplay: true)
+                    engine.load(url: file, startAt: startAt, autoplay: true)
                 }
             }
         }

@@ -8885,6 +8885,37 @@ function streamOpen(headB64, fileLen, spadeB64, sid) {
     if (s == null) return JSON.stringify({ error: '流式索引建立失败（布局不符）' });
 
     __streams[sid || "default"] = s;
+
+    // 把解密需要的全部材料一次性交给 Swift：密钥、逐帧 IV、采样表。
+    // 之后每帧的解密在 Swift 里用 CommonCrypto 做，不再过 base64 桥。
+    function packTrack(t) {
+      if (!t || !t.entries || !t.entries.length) return null;
+      var ivWidth = (t.ivSize || 8) * 2;
+      var off = [], sz = [], ivs = '';
+      for (var i = 0; i < t.entries.length; i++) {
+        var e = t.entries[i];
+        off.push(e.origOffset);
+        sz.push(e.size);
+        var h = (t.ivs && t.ivs[e.index]) ? String(t.ivs[e.index]) : '';
+        if (h.length < ivWidth) h = h + new Array(ivWidth - h.length + 1).join('0');
+        ivs += h.slice(0, ivWidth);
+      }
+      return {
+        handler: t.handler,
+        ivWidth: ivWidth,
+        baseIv: t.baseIv || t.fallbackIv || '',
+        off: off,
+        sz: sz,
+        ivs: ivs
+      };
+    }
+
+    var videoTrack = s.tracks[s.videoTrackIndex] || s.tracks[0];
+    var audioTrack = null;
+    for (var k = 0; k < s.tracks.length; k++) {
+      if (s.tracks[k].handler === 'soun') { audioTrack = s.tracks[k]; break; }
+    }
+
     return JSON.stringify({
       plainHead: s.plainHead.toString('base64'),
       plainHeadLen: s.plainHeadLen,
@@ -8894,6 +8925,9 @@ function streamOpen(headB64, fileLen, spadeB64, sid) {
       headLen: s.headLen,
       delta: s.delta,
       sampleCount: s.all.length,
+      keyHex: s.keyHex,
+      video: packTrack(videoTrack),
+      audio: packTrack(audioTrack)
     });
   } catch (e) {
     return JSON.stringify({ error: String((e && e.message) || e) });

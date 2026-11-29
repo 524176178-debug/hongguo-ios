@@ -114,7 +114,11 @@ struct MP4TrackIndex {
             asbd.mFormatID = audioFormatID()
             asbd.mFormatFlags = 0
             asbd.mBytesPerPacket = 0
-            asbd.mFramesPerPacket = 1024
+            // 每包样本数不能硬写 1024。这批片源 HE-AACv2 的核心采样率 22050、
+            // 输出 44100，一帧覆盖 2048 个输出样本，stts 里的 delta 也是 2048。
+            // 按 1024 声明会和真实帧时长冲突，渲染器只肯播第一帧就 .failed
+            // —— 表现就是「响了一声，然后再也没声」。
+            asbd.mFramesPerPacket = UInt32(max(1, durations.first.map { Int($0) } ?? 1024))
             asbd.mBytesPerFrame = 0
             asbd.mChannelsPerFrame = UInt32(channels)
             asbd.mBitsPerChannel = 0
@@ -131,6 +135,8 @@ struct MP4TrackIndex {
                 &asbdSize,
                 &asbd
             )
+            // FormatInfo 会按 formatID 重置每包样本数，这里再钉回真实值
+            asbd.mFramesPerPacket = UInt32(max(1, durations.first.map { Int($0) } ?? 1024))
 
             // 这个函数名字带 CM 前缀，属于 CoreMedia；不带前缀的 AudioFormatDescriptionCreate 不存在
             // magicCookie 优先用完整 esds 载荷；只有拿不到时才退回 ASC

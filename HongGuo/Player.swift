@@ -490,8 +490,17 @@ struct PlayerScreen: View {
                     saveProgress()
                     dismiss()
                 } label: {
-                    Image(systemName: "chevron.left").font(.title3.weight(.semibold))
+                    // 点击区必须撑到 44×44：原来只有一个 20pt 图标，
+                    // 手指点在图标边缘就落到下面的手势层，被当成「单击切换控制层」，
+                    // 于是点了跟没点一样。contentShape 保证整块都吃点击。
+                    Image(systemName: "chevron.left")
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        .background(.black.opacity(0.28), in: Circle())
                 }
+                .buttonStyle(.plain)
+                .zIndex(2)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(target?.dramaTitle ?? "")
                         .font(.subheadline.weight(.semibold)).lineLimit(1)

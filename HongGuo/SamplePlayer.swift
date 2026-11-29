@@ -223,6 +223,8 @@ final class SamplePlayer: ObservableObject {
     /// activate() 会被反复触发，每次都当没加载过再 load 一次，
     /// generation 一路递增，前面每一次解析结果都被自己丢掉 —— 结果就是永远黑屏。
     @Published private(set) var isLoading = false
+    /// 音频为什么没接上。有画面却静音时，这一行直接指出断在哪一环。
+    @Published private(set) var audioNote: String?
     let audioRenderer = AVSampleBufferAudioRenderer()
     let synchronizer = AVSampleBufferRenderSynchronizer()
 
@@ -528,11 +530,20 @@ final class SamplePlayer: ObservableObject {
                 synchronizer.addRenderer(audioRenderer)
                 audioAttached = true
             }
+            audioNote = nil
         } else {
             audioTrack = nil
             audioDesc = nil
             audioSource = nil
             detachAudio()
+            // 三环里断在哪一环，直接说出来，不用再靠猜
+            if index.audio == nil {
+                audioNote = "音频索引缺失（moov 里没解出 soun 轨）"
+            } else if session.info.audio == nil {
+                audioNote = "音频采样表缺失（streamOpen 没返回 audio）"
+            } else {
+                audioNote = "音频参数集解析失败（asc=\(index.audio?.audioConfig.count ?? 0)B）"
+            }
         }
 
         // 时间轴先停在起始位置：等音视频都喂进至少一帧再走。

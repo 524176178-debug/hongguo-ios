@@ -114,6 +114,18 @@ struct MP4TrackIndex {
             asbd.mBitsPerChannel = 0
             asbd.mReserved = 0
 
+            // 必须让 CoreAudio 把派生字段补全（mBytesPerPacket / mBytesPerFrame
+            // / mBitsPerChannel 等）。全 0 的 ASBD 交给 CMAudioFormatDescriptionCreate
+            // 会被判成不完整格式直接失败，返回 nil，于是音频轨被摘掉、全程静音。
+            var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            AudioFormatGetProperty(
+                kAudioFormatProperty_FormatInfo,
+                0,
+                nil,
+                &asbdSize,
+                &asbd
+            )
+
             // 这个函数名字带 CM 前缀，属于 CoreMedia；不带前缀的 AudioFormatDescriptionCreate 不存在
             var out: CMAudioFormatDescription?
             let status: OSStatus = withUnsafePointer(to: &asbd) { asbdPtr in

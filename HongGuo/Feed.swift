@@ -151,6 +151,21 @@ private struct FeedCard: View {
                 .allowsHitTesting(false)
             }
 
+            // 音频没接上时的定位信息：小字放在角落，不挡画面
+            if isActive, let note = engine.audioNote {
+                VStack {
+                    Spacer()
+                    Text("🔇 \(note)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.yellow.opacity(0.9))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.6), in: Capsule())
+                        .padding(.bottom, 120)
+                }
+                .allowsHitTesting(false)
+            }
+
             LinearGradient(
                 colors: [.clear, .clear, .black.opacity(0.75)],
                 startPoint: .center,

@@ -84,7 +84,6 @@ struct MP4TrackIndex {
             return status == noErr ? desc : nil
         } else {
             guard !audioConfig.isEmpty else { return nil }
-            var desc: CMFormatDescription?
             var asbd = AudioStreamBasicDescription()
             asbd.mSampleRate = Float64(sampleRate)
             asbd.mFormatID = kAudioFormatMPEG4AAC
@@ -95,19 +94,25 @@ struct MP4TrackIndex {
             asbd.mChannelsPerFrame = UInt32(channels)
             asbd.mBitsPerChannel = 0
             asbd.mReserved = 0
-            let status = audioConfig.withUnsafeBufferPointer { cfg -> OSStatus in
-                AudioFormatDescriptionCreate(
-                    allocator: kCFAllocatorDefault,
-                    asbd: &asbd,
-                    layoutSize: 0,
-                    layout: nil,
-                    magicCookieSize: cfg.count,
-                    magicCookie: cfg.baseAddress,
-                    extensions: nil,
-                    formatDescriptionOut: &desc
-                )
+
+            // 这个函数名字带 CM 前缀，属于 CoreMedia；不带前缀的 AudioFormatDescriptionCreate 不存在
+            var out: CMAudioFormatDescription?
+            let status: OSStatus = withUnsafePointer(to: &asbd) { asbdPtr in
+                audioConfig.withUnsafeBufferPointer { cfg -> OSStatus in
+                    CMAudioFormatDescriptionCreate(
+                        allocator: kCFAllocatorDefault,
+                        asbd: asbdPtr,
+                        layoutSize: 0,
+                        layout: nil,
+                        magicCookieSize: cfg.count,
+                        magicCookie: cfg.baseAddress.map { UnsafeRawPointer($0) },
+                        extensions: nil,
+                        formatDescriptionOut: &out
+                    )
+                }
             }
-            return status == noErr ? desc : nil
+            guard status == noErr, let made = out else { return nil }
+            return made
         }
     }
 }

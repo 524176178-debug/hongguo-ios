@@ -43,6 +43,13 @@ final class SampleSource {
         session.invalidateAndCancel()
     }
 
+    /// 同步闭包里加锁，避开 async 上下文直接调 lock() 的告警
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
     /// 某个采样（时间序）在原始文件里的起止
     func range(of sample: Int, plainOffsets: [Int], sizes: [Int], delta: Int) -> (start: Int, end: Int)? {
         guard sample >= 0, sample < plainOffsets.count, sample < sizes.count else { return nil }
@@ -68,10 +75,11 @@ final class SampleSource {
         let list = Array(samples).filter { $0 >= 0 && $0 < plainOffsets.count }
         guard let first = list.first, let last = list.last else { return }
 
-        lock.lock()
-        let missing = list.filter { cache[$0] == nil && !inFlight.contains($0) }
-        for m in missing { inFlight.insert(m) }
-        lock.unlock()
+        let missing: [Int] = locked {
+            let m = list.filter { cache[$0] == nil && !inFlight.contains($0) }
+            for x in m { inFlight.insert(x) }
+            return m
+        }
         guard !missing.isEmpty else { return }
 
         let start = plainOffsets[first] + delta

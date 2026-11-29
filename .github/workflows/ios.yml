@@ -70,8 +70,10 @@ jobs:
 
       - name: 编译（不签名）
         run: |
-          set -e
-          xcodebuild \
+          # pipefail 必须开：xcodebuild 后面接了 tee，不开的话
+          # 失败退出码会被 tee 吃掉，脚本继续跑，最后只产出一个空的 .app
+          set -eo pipefail
+          if ! xcodebuild \
             -project HongGuo.xcodeproj \
             -scheme HongGuo \
             -configuration Release \
@@ -80,7 +82,14 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            | tee build.log
+            2>&1 | tee build.log; then
+            echo "::error::xcodebuild 失败"
+            echo "===== 编译错误（前 20 条）====="
+            grep -n "error:" build.log | head -20 || echo "日志里没有 error: 行"
+            echo "===== 日志末尾 ====="
+            tail -n 40 build.log
+            exit 1
+          fi
           echo "--- 编译结束 ---"
           tail -n 5 build.log
 

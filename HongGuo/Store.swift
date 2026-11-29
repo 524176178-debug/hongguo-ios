@@ -619,10 +619,13 @@ final class AppStore: ObservableObject {
                 return out.sorted { $0.0 < $1.0 }.map { $0.1 }
             }
             feedItems = fetched
-            // 前几条立刻建会话，滑到就有画面。
-            // 只建 3 条不够：用户很快滑到第 4 条时那边还没开始建，看到的就是黑屏。
-            for i in 0..<min(6, fetched.count) {
-                ensureFeedSession(at: i)
+            // 列表先显示出来，再在后台按顺序逐条建会话。
+            // 不 await 在这里：await 会让 feedLoading 一直为 true，首屏一直空白。
+            // 也不用并发：并发只会一起去抢 Chain 的 JS 锁，完成顺序不可控。
+            Task {
+                for i in 0..<min(4, fetched.count) {
+                    await ensureFeedSessionSync(at: i)
+                }
             }
         } catch {
             message = (error as? HGError)?.message ?? error.localizedDescription
@@ -647,17 +650,20 @@ final class AppStore: ObservableObject {
     }
 
     func ensureFeedSession(at index: Int) {
+        Task { await ensureFeedSessionSync(at: index) }
+    }
+
+    /// 建好再返回的版本。首页用它按顺序建，
+    /// 保证第 1 条一定最先可用 —— 同时发 6 个只会一起去抢 Chain 的 JS 锁，
+    /// 谁先拿到谁先好，「第二条」完全可能排在第六个后面，滑过去就是黑的。
+    func ensureFeedSessionSync(at index: Int) async {
         guard index >= 0, index < feedItems.count else { return }
         let item = feedItems[index]
         if feedSessions[item.drama.id] != nil { return }
-        let vid = item.episode.id
-        Task {
-            if let session = await makeStreamSession(vid: vid) {
-                feedSessions[item.drama.id] = session
-                feedSessionOrder.append(item.drama.id)
-                trimFeedSessions()
-            }
-        }
+        guard let session = await makeStreamSession(vid: item.episode.id) else { return }
+        feedSessions[item.drama.id] = session
+        feedSessionOrder.append(item.drama.id)
+        trimFeedSessions()
     }
 
     func feedSession(_ item: FeedItem) -> StreamSession? {

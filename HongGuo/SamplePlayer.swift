@@ -1,4 +1,4 @@
-// v0.6.7a · 前后台切换自愈：flush 后回到关键帧并同步时间轴，不再停在「解码器重置（未知）」
+// v0.6.9a · 换集重建整个显示图层（flush 不保证队列清空，旧帧混新格式会抛异常闪退）
 import Foundation
 import SwiftUI
 import AVFoundation
@@ -213,7 +213,11 @@ final class SampleSource {
 /// 没有 AVPlayer 的起播状态机，切过去就是喂帧。
 @MainActor
 final class SamplePlayer: ObservableObject {
-    let layer = AVSampleBufferDisplayLayer()
+    /// 必须可替换：换集时 flush() 只是「请求清空」，队列里的旧帧可能还没丢干净，
+    /// 这时喂进新一集的 sample（分辨率、参数集都可能不同）会让图层抛
+    /// Objective-C 异常 —— Swift catch 不到，表现为点到某一集瞬间闪退。
+    /// 换集就整个换一张新图层，队列天然是干净的。
+    @Published private(set) var layer = AVSampleBufferDisplayLayer()
     let audioRenderer = AVSampleBufferAudioRenderer()
     let synchronizer = AVSampleBufferRenderSynchronizer()
 
@@ -333,6 +337,21 @@ final class SamplePlayer: ObservableObject {
         position = keyPts
     }
 
+    /// 换一张干净的图层。
+    ///
+    /// flush() 只是把「请清空」排进队列，返回时队里可能还有旧帧；
+    /// 紧接着喂新一集的 sample，格式一旦对不上，AVFoundation 会抛
+    /// Objective-C 异常，Swift 无法捕获 —— 这就是换集闪退。
+    /// 换新图层就没这个问题，旧图层连同它队里的东西一起被丢掉。
+    private func rebuildLayer() {
+        synchronizer.removeRenderer(layer)
+        layer.flush()
+        let fresh = AVSampleBufferDisplayLayer()
+        fresh.videoGravity = .resizeAspect
+        layer = fresh
+        synchronizer.addRenderer(fresh)
+    }
+
     private func tick() {
         if layer.status == .failed {
             // 自愈要节流：重喂之后要等网络把关键帧取回来才会恢复，
@@ -389,7 +408,7 @@ final class SamplePlayer: ObservableObject {
         audioNext = 0
         // 先停时间轴再清队列，否则 synchronizer 还在推进旧片段的帧
         synchronizer.setRate(0, time: .zero)
-        layer.flush()
+        rebuildLayer()
         audioRenderer.flush()
 
         guard let index = try? MP4Index.parse(session.info.plainHead) else {
@@ -685,7 +704,8 @@ struct SampleVideoSurface: UIViewRepresentable {
     /// 只在 updateUIView 里设 frame 是不够的：那时视图往往还是 zero 尺寸，
     /// 之后布局变化不会再回调，layer 就永远是 0×0 —— 表现为有声无画的黑屏。
     final class HostView: UIView {
-        let videoLayer: AVSampleBufferDisplayLayer
+        /// 可替换：换集时播放器会换一张新图层，这里要跟着换上去
+        var videoLayer: AVSampleBufferDisplayLayer
 
         init(videoLayer: AVSampleBufferDisplayLayer) {
             self.videoLayer = videoLayer
@@ -696,6 +716,15 @@ struct SampleVideoSurface: UIViewRepresentable {
 
         required init?(coder: NSCoder) {
             fatalError("init(coder:) has not been implemented")
+        }
+
+        func swap(to next: AVSampleBufferDisplayLayer) {
+            guard videoLayer !== next else { return }
+            videoLayer.removeFromSuperlayer()
+            videoLayer = next
+            next.videoGravity = .resizeAspect
+            self.layer.addSublayer(next)
+            setNeedsLayout()
         }
 
         override func layoutSubviews() {
@@ -713,6 +742,7 @@ struct SampleVideoSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: HostView, context: Context) {
+        uiView.swap(to: layer)
         if uiView.videoLayer.frame != uiView.bounds {
             uiView.setNeedsLayout()
         }

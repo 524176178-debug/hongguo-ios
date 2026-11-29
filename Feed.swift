@@ -1,0 +1,241 @@
+import SwiftUI
+import AVFoundation
+
+/// 沉浸流：打开 App 就看，上下滑换剧，点进去追剧。
+///
+/// 秒切的来源是预取 —— 前 3 条在进流时就下好解密好，
+/// 每条都是本地文件，滑动只是换一个 AVPlayerItem。
+struct FeedScreen: View {
+    @ObservedObject var store: AppStore
+    @State private var index: Int = 0
+    @State private var dragOffset: CGFloat = 0
+    @State private var verticalDrag: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
+
+                if store.feedItems.isEmpty {
+                    FeedPlaceholder(loading: store.feedLoading)
+                } else {
+                    // 只渲染当前及前后各一条，滑动手感跟手
+                    ZStack {
+                        ForEach(Array(store.feedItems.enumerated()), id: \.element.id) { i, item in
+                            if abs(i - index) <= 1 {
+                                FeedCard(
+                                    store: store,
+                                    item: item,
+                                    file: store.feedFile(item),
+                                    isActive: i == index
+                                )
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .offset(y: CGFloat(i - index) * geo.size.height + dragOffset)
+                            }
+                        }
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 10)
+                            .onChanged { v in
+                                let dy = v.translation.height
+                                let last = store.feedItems.count - 1
+                                if (index == 0 && dy > 0) || (index == last && dy < 0) {
+                                    dragOffset = dy * 0.3
+                                } else {
+                                    dragOffset = dy
+                                }
+                            }
+                            .onEnded { v in
+                                let dy = v.predictedEndTranslation.height
+                                let last = store.feedItems.count - 1
+                                if dy < -80, index < last {
+                                    index += 1
+                                } else if dy > 80, index > 0 {
+                                    index -= 1
+                                }
+                                withAnimation(.easeOut(duration: 0.24)) {
+                                    dragOffset = 0
+                                }
+                            }
+                    )
+                }
+
+                // 顶部标题条
+                VStack {
+                    HStack {
+                        Text("红果短剧")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .shadow(radius: 4)
+                        Spacer()
+                        Button {
+                            Task { await store.loadFeed(force: true) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .foregroundStyle(.white)
+                                .padding(10)
+                                .background(.black.opacity(0.35), in: Circle())
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    Spacer()
+                }
+            }
+        }
+        .task {
+            await store.loadFeed()
+        }
+        .onChange(of: index) { newValue in
+            store.feedDidShow(newValue)
+        }
+    }
+}
+
+/// 单条：铺满屏幕的视频 + 底部信息 + 右侧动作
+private struct FeedCard: View {
+    @ObservedObject var store: AppStore
+    let item: FeedItem
+    let isActive: Bool
+
+    @StateObject private var engine = PlayerEngine()
+    @State private var loading = true
+
+    var body: some View {
+        ZStack {
+            if store.feedSession(item) != nil, engine.duration > 0 {
+                VideoSurface(player: engine.player) { _ in }
+                    .ignoresSafeArea()
+            } else if store.feedSession(item) != nil {
+                VideoSurface(player: engine.player) { _ in }
+                    .ignoresSafeArea()
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+            } else {
+                // 还没准备好：先显示封面，不让屏幕空着
+                RemoteImage(item.drama.cover)
+                    .ignoresSafeArea()
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+            }
+
+            LinearGradient(
+                colors: [.clear, .clear, .black.opacity(0.75)],
+                startPoint: .center,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+
+            VStack {
+                Spacer()
+                HStack(alignment: .bottom, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(item.drama.title)
+                            .font(.title3.bold())
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                        HStack(spacing: 8) {
+                            Text("共 \(item.drama.episodeCount) 集")
+                            Text("·")
+                            Text("第 1 集")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+
+                        Button {
+                            store.openFromFeed(item)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "play.fill")
+                                Text("去追剧")
+                            }
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .background(Color.red, in: Capsule())
+                        }
+                        .padding(.top, 4)
+                    }
+                    Spacer()
+                    VStack(spacing: 18) {
+                        FeedAction(icon: "heart.fill", label: "收藏") {
+                            store.toggleFavorite(item.drama)
+                        }
+                        FeedAction(icon: "arrow.up.arrow.down", label: "换剧") {
+                            // 提示用法，不占空间
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 28)
+            }
+        }
+        .onAppear { activate() }
+        .onDisappear { engine.pause() }
+        .onChange(of: isActive) { active in
+            if active { activate() } else { engine.pause() }
+        }
+        .onChange(of: store.feedSessions.count) { _ in activate() }
+        .onTapGesture {
+            if engine.isPlaying { engine.pause() } else { engine.play() }
+        }
+    }
+
+    private func activate() {
+        guard isActive else { return }
+        guard let session = store.feedSession(item) else { return }
+        if engine.duration <= 0 || !engine.isPlaying {
+            engine.loadStream(session, startAt: 0, autoplay: true)
+        }
+    }
+}
+
+private struct FeedAction: View {
+    let icon: String
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(.black.opacity(0.35), in: Circle())
+                Text(label)
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct FeedPlaceholder: View {
+    let loading: Bool
+    var body: some View {
+        VStack(spacing: 14) {
+            if loading {
+                ProgressView().tint(.white)
+                Text("正在准备…")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.7))
+            } else {
+                Image(systemName: "play.rectangle")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.white.opacity(0.4))
+                Text("下拉或点右上角刷新")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+        }
+    }
+}

@@ -209,7 +209,12 @@ private struct FeedCard: View {
         .onChange(of: isActive) { active in
             if active { activate() } else { engine.pause() }
         }
-        .onChange(of: store.feedSessions.count) { _ in activate() }
+        // 只关心「自己这条」的会话好了没有。
+        // 以前监听 feedSessions.count：别的条建好也会触发本卡重来一次，
+        // 8 条陆续建好就是 8 次无意义的重载。
+        .onChange(of: store.feedSession(item) != nil) { ready in
+            if ready { activate() }
+        }
     }
 
     private func activate() {
@@ -219,6 +224,11 @@ private struct FeedCard: View {
             engine.play()
             return
         }
+        // 正在后台解析的那一次还没出结果，别再来一次。
+        // 少了这一行：feedSessions 每建好一条就 onChange 触发一次 activate，
+        // 8 条陆续建好就是 8 次重入，每次 load() 都把 generation 加一，
+        // 于是前 7 次解析结果全被自己作废 —— 最后一片黑。
+        guard !engine.isLoading else { return }
         if engine.failed != nil {
             guard loadAttempts < 3 else { return }
             loadAttempts += 1

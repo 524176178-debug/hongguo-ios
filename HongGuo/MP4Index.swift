@@ -38,6 +38,19 @@ struct MP4TrackIndex {
     ///
     /// 参数集指针必须在同一个 withUnsafeBufferPointer 里构造并传递：
     /// 一旦把 baseAddress 存到闭包外面再用，那块内存可能已经失效。
+    /// 从 AudioSpecificConfig 的头 5 位读出 audioObjectType，映射成 CoreAudio 的 formatID。
+    /// 5 = SBR（HE-AAC），29 = PS（HE-AACv2），核心采样率只有输出的一半，
+    /// 用 AAC-LC 的 formatID 解出来是静音。
+    private func audioFormatID() -> AudioFormatID {
+        guard let first = audioConfig.first else { return kAudioFormatMPEG4AAC }
+        let aot = Int(first >> 3)
+        switch aot {
+        case 5: return kAudioFormatMPEG4AAC_HE
+        case 29: return kAudioFormatMPEG4AAC_HE_V2
+        default: return kAudioFormatMPEG4AAC
+        }
+    }
+
     func makeFormatDescription() -> CMFormatDescription? {
         if isVideo {
             guard !parameterSets.isEmpty else { return nil }
@@ -89,7 +102,10 @@ struct MP4TrackIndex {
             guard !audioConfig.isEmpty else { return nil }
             var asbd = AudioStreamBasicDescription()
             asbd.mSampleRate = Float64(sampleRate)
-            asbd.mFormatID = kAudioFormatMPEG4AAC
+            // formatID 必须跟着 ASC 里的 audioObjectType 走。
+            // 实测这批片源里两种都有：1210 = AAC-LC，eb8a0800 = HE-AACv2(PS)。
+            // 统一按 kAudioFormatMPEG4AAC 声明，HE 那几条解码器建不出来，就没声音。
+            asbd.mFormatID = audioFormatID()
             asbd.mFormatFlags = 0
             asbd.mBytesPerPacket = 0
             asbd.mFramesPerPacket = 1024
@@ -477,11 +493,15 @@ struct MP4Index {
         track.parameterSets = sets
     }
 
-    /// esds：一路 TLV，找到 DecoderSpecificInfo（tag 0x05）就是 AudioSpecificConfig
+    /// esds：描述符是**嵌套**的，路径固定为
+    ///   0x03 ES_Descriptor → 0x04 DecoderConfigDescriptor → 0x05 DecoderSpecificInfo
+    /// AudioSpecificConfig 在最里层。只在顶层扫 0x05 永远扫不到，
+    /// audioConfig 一直是空的 —— 表现就是「有画面但一点声音都没有」。
     private static func readESDS(_ data: Data, _ box: Box, into track: inout MP4TrackIndex) {
         var p = box.start + 4
         let end = box.end
-        while p < end {
+        var depth = 0
+        while p + 1 < end && depth < 8 {
             let tag = data.byte(p)
             p += 1
             // 描述符长度是 7 位一段，最多 4 段
@@ -493,15 +513,33 @@ struct MP4Index {
                 len = (len << 7) | Int(b & 0x7F)
                 if b & 0x80 == 0 { break }
             }
-            if tag == 0x05 {
-                guard p + len <= end, len > 0 else { return }
-                track.audioConfig = [UInt8](data[p..<(p + len)])
-                return
-            }
-            if tag == 0x03 {
-                // ES_Descriptor 有 3 字节固定头，跳过再继续找子描述符
-                p += min(3, len)
+            guard len >= 0, p + len <= end else { return }
+
+            switch tag {
+            case 0x05:
+                if len > 0 {
+                    track.audioConfig = [UInt8](data[p..<(p + len)])
+                    return
+                }
+            case 0x03:
+                // ES_ID(2) + flags(1)；flags 高位可能再带 dependsOn / URL / OCR
+                var skip = 3
+                if skip <= len {
+                    let flags = data.byte(p + 2)
+                    if flags & 0x80 != 0 { skip += 2 }
+                    if flags & 0x40 != 0 { skip += 1 + Int(data.byte(p + skip)) }
+                    if flags & 0x20 != 0 { skip += 2 }
+                }
+                p += min(skip, len)
+                depth += 1
                 continue
+            case 0x04:
+                // objectType(1) + streamType(1) + bufferSize(3) + maxBitrate(4) + avgBitrate(4)
+                p += min(13, len)
+                depth += 1
+                continue
+            default:
+                break
             }
             p += len
         }

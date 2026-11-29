@@ -1,4 +1,4 @@
-// v0.6.12a · 接入音频（audioRenderer 挂 synchronizer，双首帧到齐才启动时间轴）+ 索引后台解析
+// v0.6.13a · is/loading 防重入（session 陆续建成会反复触发 load，generation 自食其果导致永远黑屏）
 import Foundation
 import SwiftUI
 import AVFoundation
@@ -218,6 +218,11 @@ final class SamplePlayer: ObservableObject {
     /// Objective-C 异常 —— Swift catch 不到，表现为点到某一集瞬间闪退。
     /// 换集就整个换一张新图层，队列天然是干净的。
     @Published private(set) var layer = AVSampleBufferDisplayLayer()
+    /// 正在准备这一集（后台解析索引中）。
+    /// duration 在解析完成前恒为 0，只靠 duration 判断「已加载」会失效：
+    /// activate() 会被反复触发，每次都当没加载过再 load 一次，
+    /// generation 一路递增，前面每一次解析结果都被自己丢掉 —— 结果就是永远黑屏。
+    @Published private(set) var isLoading = false
     let audioRenderer = AVSampleBufferAudioRenderer()
     let synchronizer = AVSampleBufferRenderSynchronizer()
 
@@ -423,6 +428,7 @@ final class SamplePlayer: ObservableObject {
         pumpTask?.cancel()
         stopSources()
 
+        isLoading = true
         failed = nil
         position = startAt
         lastPts = startAt
@@ -453,6 +459,9 @@ final class SamplePlayer: ObservableObject {
 
     /// 索引解析完成后的装配，回到主线程执行
     private func apply(index parsed: MP4Index?, session: StreamSession, startAt: Double, gen: Int) {
+        // 无论成败都要解除 loading：否则这条卡片会永远停在「准备中」，
+        // 后面再有 activate() 也不会重试
+        defer { isLoading = false }
         guard let index = parsed else {
             failed = "mp4 索引解析失败"
             return

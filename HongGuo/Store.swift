@@ -511,18 +511,29 @@ final class AppStore: ObservableObject {
         defer { building.remove(vid) }
 
         do {
-            let info = try await Chain.shared.playback(vid: vid, quality: quality)
+            // playback 必须放到后台跑。它内部要拿 JS 上下文的锁，
+            // 锁被后台的签名线程占着的时候，在 MainActor 上等锁会把主线程整个挂住 ——
+            // 表现就是播放页点左上角返回完全没反应，像被什么挡住了。
+            let info: PlaybackInfo
+            do {
+                info = try await Task.detached(priority: .userInitiated) {
+                    try await Chain.shared.playback(vid: vid, quality: quality)
+                }.value
+            } catch {
+                lastStreamError = "请求失败：\(error.localizedDescription)"
+                return nil
+            }
             guard let url = URL(string: info.url), !info.spadeA.isEmpty else {
                 lastStreamError = "播放地址为空"
                 return nil
             }
 
-            // 头部按阶梯取，不再一刀切 192KB。
+            // 头部按阶梯取，不再一刀切。实测 8 部剧里 moov 最大 254KB，
             // moov 的大小随剧集长度差别很大：短剧 90KB 就够，长剧可能几百 KB。
             // 切太小会让一部分剧 streamOpen 直接返回空 —— 那条就永远黑屏，
             // 而且报错只在最后一条上显示出来，看起来像是「只有某几条坏」。
-            // 从小往大试，解析成功立刻停，正常情况还是只下载 192KB。
-            let ladder = [196_608, 786_432, 2_097_152]
+            // 所以首档给 320KB（8 部全中），慢的才继续往上试。
+            let ladder = [327_680, 786_432, 2_097_152]
             var total = 0
             var parsed: StreamInit?
             var headBytes = 0

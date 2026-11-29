@@ -104,6 +104,8 @@ private struct FeedCard: View {
     let isActive: Bool
 
     @StateObject private var engine = SamplePlayer()
+    /// 失败后允许有限次重试：滑回来仍是黑屏却不重试，等于这条永久坏掉
+    @State private var loadAttempts = 0
 
     var body: some View {
         ZStack {
@@ -208,9 +210,10 @@ private struct FeedCard: View {
             engine.play()
             return
         }
-        // 已经失败过的不要再试：onAppear / onChange 会反复触发，
-        // 每次都重新解析一遍索引只会让界面更卡
-        if engine.failed != nil { return }
+        if engine.failed != nil {
+            guard loadAttempts < 3 else { return }
+            loadAttempts += 1
+        }
         engine.load(session: session, startAt: 0)
     }
 }

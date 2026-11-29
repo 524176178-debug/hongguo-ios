@@ -557,10 +557,12 @@ final class AppStore: ObservableObject {
     /// 只留最近几个，避免几十个解密会话占内存。
     /// 首屏正在用的和正在播的不能被销毁，否则滑回去会退回封面。
     private func trimSessions() {
-        guard sessionOrder.count > 8 else { return }
+        // 上限要盖住「首页预建的 6 条 + 正在播的 1 条 + 详情页预取」，否则
+        // 刚建好的首屏会话会被这里清掉，滑回去只剩封面
+        guard sessionOrder.count > 12 else { return }
         let protected = Set(feedSessions.values.map { $0.vid })
         var i = 0
-        while sessionOrder.count > 8 && i < sessionOrder.count {
+        while sessionOrder.count > 12 && i < sessionOrder.count {
             let vid = sessionOrder[i]
             if protected.contains(vid) || vid == playTarget?.episodeId {
                 i += 1
@@ -607,8 +609,9 @@ final class AppStore: ObservableObject {
                 if items.count >= 8 { break }
             }
             feedItems = items
-            // 前三条立刻建会话，滑到就有画面
-            for i in 0..<min(3, items.count) {
+            // 前几条立刻建会话，滑到就有画面。
+            // 只建 3 条不够：用户很快滑到第 4 条时那边还没开始建，看到的就是黑屏。
+            for i in 0..<min(6, items.count) {
                 ensureFeedSession(at: i)
             }
         } catch {
@@ -653,8 +656,9 @@ final class AppStore: ObservableObject {
 
     private func trimFeedSessions() {
         // 只从视图字典里摘掉，不销毁会话 —— 生命周期归 sessionCache 管，
-        // 否则滑回来的时候命中的是一个已经关掉的会话
-        while feedSessionOrder.count > 4 {
+        // 否则滑回来的时候命中的是一个已经关掉的会话。
+        // 上限要大于「预建条数」，否则刚建好就被自己摘掉，滑过去就是黑屏。
+        while feedSessionOrder.count > 6 {
             let key = feedSessionOrder.removeFirst()
             feedSessions[key] = nil
         }

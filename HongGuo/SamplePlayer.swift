@@ -1,4 +1,4 @@
-// v0.6.5a · layer 挂回 synchronizer 按 PTS 定时（不挂会全速播放）；fetch 加重试与 416 跳过
+// v0.6.6a · 修复播完连环触发导致的闪退（duration 归零 + videoNext>0 守卫）；fetch 重试
 import Foundation
 import SwiftUI
 import AVFoundation
@@ -289,8 +289,14 @@ final class SamplePlayer: ObservableObject {
         if t.isFinite, t >= 0, duration > 0 {
             position = min(t, duration)
         }
-        if duration > 1, position >= duration - 0.2, !reachedEnd {
+        // 「播完」必须同时满足：真的喂过帧 + 走到结尾。
+        // 少了 videoNext > 0 这个条件就会连环触发：load 失败时 duration 还是上一集的，
+        // position 也停在上一集末尾，于是 tick 一次又一次判定播完，
+        // playNext 一秒钟能跳几十集，内存和连接池一起爆 —— 表现为闪退。
+        if duration > 1, position >= duration - 0.2, !reachedEnd, videoNext > 0 {
             reachedEnd = true
+            isPlaying = false
+            synchronizer.setRate(0, time: synchronizer.currentTime())
             onEnd?()
         }
         onTick?(position, duration)
@@ -308,6 +314,9 @@ final class SamplePlayer: ObservableObject {
         position = startAt
         lastPts = startAt
         reachedEnd = false
+        // 时长必须清零：解析成功前它还是上一集的值，
+        // 留着的话 tick 会拿旧的 duration 去比新的 position，误判成播完
+        duration = 0
         videoNext = 0
         audioNext = 0
         // 先停时间轴再清队列，否则 synchronizer 还在推进旧片段的帧

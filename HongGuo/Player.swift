@@ -293,6 +293,8 @@ struct PlayerScreen: View {
     @State private var showSpeed = false
     @State private var showQuality = false
     @State private var hideTask: Task<Void, Never>?
+    /// addTarget 会累积：onAppear 多触发一次，一次「下一集」就会连跳好几集
+    @State private var commandsBound = false
 
     // 手势
     @State private var dragMode: DragMode = .none
@@ -602,6 +604,11 @@ struct PlayerScreen: View {
     }
 
     private func bindCommands() {
+        // 幂等：addTarget 每次调用都会新增一个监听器，
+        // onAppear 只要多触发一次，按一下「下一集」就会连跳好几集
+        guard !commandsBound else { return }
+        commandsBound = true
+
         engine.onTick = { pos, dur in
             guard let t = store.playTarget, dur > 0 else { return }
             store.recordProgress(
@@ -639,6 +646,7 @@ struct PlayerScreen: View {
     }
 
     private func clearRemoteCommands() {
+        commandsBound = false
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.removeTarget(nil)
         center.pauseCommand.removeTarget(nil)

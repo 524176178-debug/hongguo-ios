@@ -1,4 +1,4 @@
-// v0.6.3b · 本文件不含 requestMediaDataIfNecessary（该接口属于 AVSampleBufferVideoRenderer，图层没有）
+// v0.6.5a · layer 挂回 synchronizer 按 PTS 定时（不挂会全速播放）；fetch 加重试与 416 跳过
 import Foundation
 import SwiftUI
 import AVFoundation
@@ -75,6 +75,8 @@ final class SampleSource {
     /// 取数据或解密失败时把原因报出去。
     /// 没有这个，失败就是一张黑屏，外面完全无从判断卡在哪一步。
     var onError: ((String) -> Void)?
+    /// 连续失败次数：偶发一次网络抖动不该在界面上弹提示
+    private var failureStreak = 0
 
     func fetch(samples: Range<Int>, plainOffsets: [Int], sizes: [Int], delta: Int) async {
         let list = Array(samples).filter { $0 >= 0 && $0 < plainOffsets.count }
@@ -95,58 +97,84 @@ final class SampleSource {
 
         let start = plainOffsets[first] + delta
         let end = plainOffsets[last] + delta + sizes[last]
-        guard end > start else { return }
+        guard end > start else {
+            unlock(missing)
+            return
+        }
 
         var req = URLRequest(url: url)
         req.setValue("bytes=\(start)-\(end - 1)", forHTTPHeaderField: "Range")
-        req.timeoutInterval = 20
+        req.timeoutInterval = 15
 
-        do {
-            let (data, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse, http.statusCode < 400, !data.isEmpty else {
-                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+        // 网络抖动重试两次：一次超时就弹提示，界面看起来像坏了
+        for attempt in 1...3 {
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    unlock(missing)
+                    return
+                }
+                guard http.statusCode < 400, !data.isEmpty else {
+                    unlock(missing)
+                    if http.statusCode == 416 {
+                        // 请求区间越过了文件末尾：按已取完处理，避免无限重试同一段
+                        for i in missing { store(i, Data()) }
+                        onError?("取数据越界（HTTP 416），已跳过尾部")
+                    } else {
+                        failureStreak += 1
+                        if failureStreak >= 2 { onError?("取数据 HTTP \(http.statusCode)") }
+                    }
+                    return
+                }
+
+                // 服务器可能忽略 Range 直接回整包，要按实际起点对齐
+                let actualStart = http.statusCode == 206 ? start : 0
+
+                var failed = 0
+                for i in list {
+                    let off = plainOffsets[i] + delta
+                    let size = sizes[i]
+                    let begin = off - actualStart
+                    guard begin >= 0, begin + size <= data.count else {
+                        failed += 1
+                        continue
+                    }
+                    let cipher = data.subdata(in: begin..<(begin + size))
+                    let ivHex = track.iv(at: offsetToEntry[off] ?? -1)
+                    let counter: [UInt8]
+                    if let iv = ivHex {
+                        counter = AESCTR.counter(from: iv)
+                    } else {
+                        counter = AESCTR.counter(base: Array(hexBytes(track.baseIv)), index: i)
+                    }
+                    if let plain = AESCTR.decrypt(cipher, key: info.keyBytes, counter: counter) {
+                        store(i, plain)
+                    } else {
+                        failed += 1
+                    }
+                }
                 unlock(missing)
-                onError?("取数据 HTTP \(code)")
+                if failed > 0 {
+                    failureStreak += 1
+                    if failureStreak >= 2 {
+                        onError?("解密失败 \(failed)/\(list.count) 帧（key \(info.keyBytes.count) 字节）")
+                    }
+                } else {
+                    failureStreak = 0
+                }
                 return
-            }
-            // 服务器可能忽略 Range 直接回整包，要按实际起点对齐
-            let actualStart: Int
-            if http.statusCode == 206 {
-                actualStart = start
-            } else {
-                actualStart = 0
-            }
-
-            var failed = 0
-            for i in list {
-                let off = plainOffsets[i] + delta
-                let size = sizes[i]
-                let begin = off - actualStart
-                guard begin >= 0, begin + size <= data.count else {
-                    failed += 1
+            } catch {
+                if attempt < 3 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 350_000_000)
                     continue
                 }
-                let cipher = data.subdata(in: begin..<(begin + size))
-                let ivHex = track.iv(at: offsetToEntry[off] ?? -1)
-                let counter: [UInt8]
-                if let iv = ivHex {
-                    counter = AESCTR.counter(from: iv)
-                } else {
-                    counter = AESCTR.counter(base: Array(hexBytes(track.baseIv)), index: i)
+                unlock(missing)
+                failureStreak += 1
+                if failureStreak >= 2 {
+                    onError?("取数据失败：\(error.localizedDescription)")
                 }
-                if let plain = AESCTR.decrypt(cipher, key: info.keyBytes, counter: counter) {
-                    store(i, plain)
-                } else {
-                    failed += 1
-                }
+                return
             }
-            unlock(missing)
-            if failed > 0 {
-                onError?("解密失败 \(failed)/\(list.count) 帧（key \(info.keyBytes.count) 字节）")
-            }
-        } catch {
-            unlock(missing)
-            onError?("取数据失败：\(error.localizedDescription)")
         }
     }
 
@@ -227,10 +255,13 @@ final class SamplePlayer: ObservableObject {
     private let batch = 24
 
     init() {
-        // 只让画面层自己按 PTS 走。
-        // 不把 layer 挂到 synchronizer 上：synchronizer 会等*所有* renderer 都有数据
-        // 才推进时间轴，音频只要一时半会儿取不到帧，视频就一帧都不显示，表现为纯黑屏。
         layer.videoGravity = .resizeAspect
+        // 图层必须挂到 synchronizer 上，它才会按 PTS 定时出画。
+        // 不挂的语义是「来一帧就显示一帧」，喂多快就播多快 ——
+        // 表现是整集几秒钟放完，而且泵送全速会把连接池打满，连带取数据超时。
+        // 只挂视频层：audioRenderer 一旦也挂上去而暂时取不到音频帧，
+        // synchronizer 会等所有 renderer 就绪才推进时间轴，画面就一帧都不显示。
+        synchronizer.addRenderer(layer)
 
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -251,6 +282,12 @@ final class SamplePlayer: ObservableObject {
             // 解码器出错后必须 flush 才能继续收帧
             layer.flush()
             if failed == nil { failed = "解码器重置（\(layer.error?.localizedDescription ?? "未知"))" }
+        }
+        // 进度以 synchronizer 的时间轴为准。
+        // 不能用「已经喂到第几帧」去估：图层有缓冲，喂进去不等于放到了那里。
+        let t = synchronizer.currentTime().seconds
+        if t.isFinite, t >= 0, duration > 0 {
+            position = min(t, duration)
         }
         if duration > 1, position >= duration - 0.2, !reachedEnd {
             reachedEnd = true
@@ -273,6 +310,8 @@ final class SamplePlayer: ObservableObject {
         reachedEnd = false
         videoNext = 0
         audioNext = 0
+        // 先停时间轴再清队列，否则 synchronizer 还在推进旧片段的帧
+        synchronizer.setRate(0, time: .zero)
         layer.flush()
         audioRenderer.flush()
 
@@ -316,6 +355,8 @@ final class SamplePlayer: ObservableObject {
 
         // 从最近的同步帧开始解，否则前面几帧解不出来
         videoNext = previousSync(at: sampleIndex(at: startAt, track: v), track: v)
+        // 时间轴从目标位置起步：图层按 PTS 定时出画，喂多快都不会加速
+        synchronizer.setRate(1.0, time: CMTime(seconds: startAt, preferredTimescale: 600))
         isPlaying = true
         startPump(gen: gen, startAt: startAt)
     }
@@ -323,12 +364,14 @@ final class SamplePlayer: ObservableObject {
     func play() {
         guard !isPlaying else { return }
         isPlaying = true
+        synchronizer.setRate(rate, time: synchronizer.currentTime())
     }
 
     func pause() {
         guard isPlaying else { return }
         isPlaying = false
-        layer.flush()
+        // 停时间轴而不是 flush：画面停在当前帧，继续时不用重新解码
+        synchronizer.setRate(0, time: synchronizer.currentTime())
     }
 
     func seek(to seconds: Double) {
@@ -338,13 +381,17 @@ final class SamplePlayer: ObservableObject {
         position = s
         lastPts = s
         reachedEnd = false
+        synchronizer.setRate(0, time: .zero)
         layer.flush()
         videoNext = previousSync(at: sampleIndex(at: s, track: v), track: v)
+        // 暂停状态下也回到 s：rate=0 会停在那里，pump 喂的帧显示成静止画面
+        synchronizer.setRate(isPlaying ? rate : 0, time: CMTime(seconds: s, preferredTimescale: 600))
     }
 
     func stop() {
         generation += 1
         pumpTask?.cancel()
+        synchronizer.setRate(0, time: .zero)
         layer.flush()
         audioRenderer.flush()
         stopSources()
@@ -364,9 +411,10 @@ final class SamplePlayer: ObservableObject {
     }
 
     func setRate(_ r: Float) {
-        // 画面层没挂同步器，速率暂时不生效：先保证能出画面，
-        // 变速等画面稳定后再接（届时改用 synchronizer 驱动并补齐音频）
         rate = r
+        if isPlaying {
+            synchronizer.setRate(r, time: synchronizer.currentTime())
+        }
     }
 
     private func stopSources() {
@@ -409,8 +457,9 @@ final class SamplePlayer: ObservableObject {
 
     /// 喂一批。返回是否真的喂了东西（决定要不要马上再喂一轮）。
     ///
-    /// 不做时间窗前瞻：图层自己的缓冲上限就是最好的窗口。
-    /// 只要 isReadyForMoreMediaData 为真就继续喂，塞满了自然停下来。
+    /// 双重限流：时间轴上跑到 currentTime + lookahead 就停，
+    /// 再叠图层自己的 isReadyForMoreMediaData。挂上 synchronizer 之后
+    /// 时间是真实的，无限喂只会把内存撑爆并打满 HTTP 连接池。
     private func pumpOnce(gen: Int) -> Bool {
         guard gen == generation else { return false }
         guard isPlaying else { return false }
@@ -418,15 +467,21 @@ final class SamplePlayer: ObservableObject {
         guard let source = videoSource else { return false }
 
         let delta = source.info.delta
+        let horizon = synchronizer.currentTime().seconds + lookahead
         var fed = false
 
         // ---- 视频 ----
         while videoNext < v.count {
             if !layer.isReadyForMoreMediaData { break }
+            let t = Double(v.pts[videoNext]) / Double(v.timescale)
+            if t > horizon { break }
             if let plain = source.cached(videoNext) {
+                if plain.isEmpty {
+                    // 越界跳过的尾部帧：占位空数据，直接掠过，别再发请求
+                    videoNext += 1
+                    continue
+                }
                 enqueueVideo(plain, index: videoNext, desc: vDesc, track: v)
-                lastPts = Double(v.pts[videoNext]) / Double(v.timescale)
-                position = lastPts
                 videoNext += 1
                 fed = true
             } else {

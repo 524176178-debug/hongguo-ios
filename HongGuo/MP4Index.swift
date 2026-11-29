@@ -139,8 +139,10 @@ struct MP4TrackIndex {
             asbd.mFramesPerPacket = UInt32(max(1, durations.first.map { Int($0) } ?? 1024))
 
             // 这个函数名字带 CM 前缀，属于 CoreMedia；不带前缀的 AudioFormatDescriptionCreate 不存在
-            // magicCookie 优先用完整 esds 载荷；只有拿不到时才退回 ASC
-            let cookie = esdsCookie.isEmpty ? audioConfig : esdsCookie
+            // magicCookie 用 ASC（AudioSpecificConfig）。这是 Apple 对 AAC 的标准 cookie。
+            // 用整段 esds 取代它会让解码器按错误的参数建起来，边播边解出噪声 ——
+            // 用户听到的是「中间突然炸的一声」，而不是没声或正常音。
+            let cookie = audioConfig.isEmpty ? esdsCookie : audioConfig
             var out: CMAudioFormatDescription?
             let status: OSStatus = withUnsafePointer(to: &asbd) { asbdPtr in
                 cookie.withUnsafeBufferPointer { cfg -> OSStatus in

@@ -218,7 +218,7 @@ final class Chain {
 
     // MARK: - 取流
     // 走 runtime 里 app-source 的完整链路：注册播放身份 → v5 签名 → 选流。
-    func playback(vid: String) async throws -> PlaybackInfo {
+    func playback(vid: String, quality: String = "best") async throws -> PlaybackInfo {
         installHTTPBridge()
 
         return try await withCheckedThrowingContinuation { continuation in
@@ -267,7 +267,7 @@ final class Chain {
                 resumeOnce(.failure(HGError("回调注入失败")))
                 return
             }
-            fn.call(withArguments: [vid, callback])
+            fn.call(withArguments: [vid, quality, callback])
             lock.unlock()
         }
     }

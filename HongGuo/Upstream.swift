@@ -8,7 +8,7 @@ struct HGError: LocalizedError {
 }
 
 /// 一部剧
-struct Drama: Identifiable, Hashable {
+struct Drama: Identifiable, Hashable, Codable {
     let id: String            // series_id（字符串，避免 2^53 精度丢失）
     var title: String
     var cover: String
@@ -177,6 +177,165 @@ final class Upstream {
         return items
     }
 
+    // MARK: - 榜单（首页推荐）
+
+    /// 首页推荐用的榜单。board: recommend / hot / new
+    ///
+    /// 走的是漫剧榜单 cell 接口，参数取自服务端实测值：
+    /// cell_id 固定、tab_type=26、selected_items=comic_series_rank，
+    /// 真正的榜由 sub_selected_items 决定。
+    func rank(_ board: String = "recommend", limit: Int = 20) async throws -> [Drama] {
+        let boardTags: [String: String] = [
+            "recommend": "comic_series_hot_rank",
+            "hot": "comic_series_hot_play",
+            "new": "comic_series_new_rank",
+        ]
+        let sub = boardTags[board] ?? "comic_series_hot_rank"
+
+        let extra: [(String, String)] = [
+            ("cell_id", "7470092475068071998"),
+            ("tab_type", "26"),
+            ("client_req_type", "2"),
+            ("client_template", "2"),
+            ("screen_width_px", "1350"),
+            ("selected_items", "comic_series_rank"),
+            ("sub_selected_items", sub),
+            // 上游按 session 走缓存，每次换一个能拿到最新榜
+            ("session_uuid", UUID().uuidString.lowercased()),
+        ]
+        let json = try await call("GET", "/reading/bookapi/bookmall/cell/change/v", extra: extra)
+        let items = Self.findRankDramas(in: json)
+        if items.isEmpty {
+            throw HGError("榜单没有返回内容（上游可能要求预热）")
+        }
+        return Array(items.prefix(max(1, limit)))
+    }
+
+    // MARK: - 分类浏览
+
+    struct BrowsePage {
+        let items: [Drama]
+        let nextOffset: Int
+        let hasMore: Bool
+    }
+
+    private static let landpagePath = "/reading/distribution/category/landpage/v"
+
+    /// 分类浏览。分页靠上游的 next_offset，实测两页零重复。
+    func browse(
+        _ filter: BrowseFilter,
+        offset: Int = 0,
+        limit: Int = 18,
+        shown: [String] = []
+    ) async throws -> BrowsePage {
+        let select: [String: Any] = [
+            "genre": [filter.genre],
+            "category_dim_theme": filter.theme.isEmpty ? [] : [filter.theme],
+            "category_dim_role": filter.role.isEmpty ? [] : [filter.role],
+            "category_dim_epoch": filter.epoch.isEmpty ? [] : [filter.epoch],
+            "sort": [filter.sort],
+            "gender": filter.gender.isEmpty ? [] : [filter.gender],
+            "creation_status": [],
+            "online_time": filter.days.isEmpty ? [] : [filter.days],
+        ]
+        let body: [String: Any] = [
+            "filter_ids": shown.joined(separator: ","),
+            "req_scene": filter.genre,
+            "offset": offset,
+            "need_selector_panel": false,
+            "limit": limit,
+            "select_items": select,
+            "session_id": "",
+            "req_type": "only_content",
+            "client_req_type": 3,
+        ]
+
+        let json = try await call("POST", Self.landpagePath, body: body)
+        let data = json["data"] as? [String: Any]
+        let arr = (data?["video_data"] as? [Any]) ?? []
+
+        var out: [Drama] = []
+        var seen = Set<String>()
+        for itAny in arr {
+            guard let it = itAny as? [String: Any] else { continue }
+            guard let drama = Self.drama(fromFeedRow: it) else { continue }
+            guard !seen.contains(drama.id) else { continue }
+            seen.insert(drama.id)
+            out.append(drama)
+        }
+
+        let next = Self.intValue(data?["next_offset"]) ?? (offset + out.count)
+        let hasMore = (data?["has_more"] as? Bool) ?? false
+        return BrowsePage(items: out, nextOffset: next, hasMore: hasMore)
+    }
+
+    /// 实时筛选面板。7 个维度由上游按体裁动态返回，不写死在客户端。
+    func filters(genre: String) async throws -> [FilterDimension] {
+        let select: [String: Any] = [
+            "genre": [genre],
+            "category_dim_theme": [],
+            "category_dim_role": [],
+            "category_dim_epoch": [],
+            "sort": [],
+            "gender": [],
+            "creation_status": [],
+            "online_time": [],
+        ]
+        let body: [String: Any] = [
+            "filter_ids": "",
+            "req_scene": genre,
+            "offset": 0,
+            "need_selector_panel": true,
+            "limit": 1,
+            "select_items": select,
+            "session_id": "",
+            "req_type": "default",
+            "client_req_type": 3,
+        ]
+
+        let json = try await call("POST", Self.landpagePath, body: body)
+        let data = json["data"] as? [String: Any]
+        let rows = (data?["selector_rows"] as? [Any]) ?? []
+
+        var out: [FilterDimension] = []
+        for rowAny in rows {
+            guard let row = rowAny as? [String: Any] else { continue }
+            let type = (row["type"] as? String) ?? ""
+            guard !type.isEmpty else { continue }
+            let name = (row["row_name"] as? String) ?? type
+
+            var opts: [FilterOption] = []
+            for itemAny in (row["items"] as? [Any]) ?? [] {
+                guard let item = itemAny as? [String: Any] else { continue }
+                let oid = (item["selector_item_id"] as? String) ?? ""
+                if oid.isEmpty { continue }
+                opts.append(FilterOption(id: oid, name: (item["show_name"] as? String) ?? oid))
+            }
+            if !opts.isEmpty {
+                out.append(FilterDimension(id: type, name: name, options: opts))
+            }
+        }
+        if out.isEmpty {
+            throw HGError("筛选面板没有返回维度")
+        }
+        return out
+    }
+
+    /// landpage 列表里的一行 -> Drama
+    static func drama(fromFeedRow it: [String: Any]) -> Drama? {
+        guard let id = idString(it["series_id"]), !id.isEmpty else { return nil }
+        let title = (it["title"] as? String) ?? ""
+        if title.isEmpty { return nil }
+        return Drama(
+            id: id,
+            title: title,
+            cover: (it["cover"] as? String) ?? "",
+            intro: (it["video_desc"] as? String) ?? "",
+            episodeCount: intValue(it["episode_cnt"]) ?? 0,
+            playCount: intValue(it["play_cnt"]) ?? 0
+        )
+    }
+
     // MARK: - 剧集
 
     /// 剧集列表：POST /novel/player/multi_video_detail/preload/v1
@@ -265,6 +424,69 @@ final class Upstream {
             }
         }
         return out
+    }
+
+    /// 榜单：data.cell_view.cell_data[*].video_data 里就是剧。
+    /// 结构与搜索不同，字段却一致（title / cover / episode_cnt / play_cnt）。
+    static func findRankDramas(in json: Any) -> [Drama] {
+        guard let root = json as? [String: Any],
+              let data = root["data"] as? [String: Any],
+              let view = data["cell_view"] as? [String: Any],
+              let cells = view["cell_data"] as? [Any] else { return [] }
+
+        var out: [Drama] = []
+        var seen = Set<String>()
+
+        for cellAny in cells {
+            guard let cell = cellAny as? [String: Any] else { continue }
+
+            // video_data 可能是数组也可能是对象，两种都见过
+            var v: [String: Any]?
+            if let arr = cell["video_data"] as? [Any] {
+                v = arr.first as? [String: Any]
+            } else if let obj = cell["video_data"] as? [String: Any] {
+                v = obj
+            }
+            guard let item = v else { continue }
+
+            // series_id 可能是字符串也可能是数字，都要接住（数字要防精度丢失）
+            let sid = Self.idString(item["series_id"]) ?? Self.idString(item["book_id"])
+            guard let id = sid, !id.isEmpty, !seen.contains(id) else { continue }
+            seen.insert(id)
+
+            let title = (item["title"] as? String) ?? ""
+            if title.isEmpty { continue }
+
+            out.append(Drama(
+                id: id,
+                title: title,
+                cover: (item["cover"] as? String) ?? "",
+                intro: (item["video_desc"] as? String) ?? "",
+                episodeCount: Self.intValue(item["episode_cnt"]) ?? 0,
+                playCount: Self.intValue(item["play_cnt"]) ?? 0
+            ))
+        }
+        return out
+    }
+
+    /// 把 JSON 里的 id 统一成字符串。Int64 优先，避免 NSNumber 走 Double 丢精度。
+    static func idString(_ value: Any?) -> String? {
+        guard let value = value else { return nil }
+        if let s = value as? String { return s.isEmpty ? nil : s }
+        if let n = value as? Int64 { return String(n) }
+        if let n = value as? Int { return String(n) }
+        if let n = value as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    static func intValue(_ value: Any?) -> Int? {
+        guard let value = value else { return nil }
+        if let n = value as? Int { return n }
+        if let n = value as? Int64 { return Int(n) }
+        if let n = value as? Double { return Int(n) }
+        if let n = value as? NSNumber { return n.intValue }
+        if let s = value as? String { return Int(s) }
+        return nil
     }
 
     static func findEpisodeList(in json: Any) -> [Episode] {

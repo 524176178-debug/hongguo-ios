@@ -114,9 +114,20 @@ private struct FeedCard: View {
                 // 还没准备好：先显示封面，不让屏幕空着
                 RemoteImage(url: item.drama.cover)
                     .ignoresSafeArea()
-                ProgressView()
-                    .progressViewStyle(.circular)
-                    .tint(.white)
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(.white)
+                    if isActive, let err = store.lastStreamError {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.9))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.45), in: Capsule())
+                    }
+                }
             }
 
             LinearGradient(

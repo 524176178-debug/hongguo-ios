@@ -509,13 +509,19 @@ final class AppStore: ObservableObject {
 
         do {
             let info = try await Chain.shared.playback(vid: vid, quality: quality)
-            guard let url = URL(string: info.url), !info.spadeA.isEmpty else { return nil }
+            guard let url = URL(string: info.url), !info.spadeA.isEmpty else {
+                lastStreamError = "播放地址为空"
+                return nil
+            }
 
             var req = URLRequest(url: url)
             req.setValue("bytes=0-524287", forHTTPHeaderField: "Range")
             req.timeoutInterval = 15
             let (head, response) = try await downloadSession.data(for: req)
-            guard let http = response as? HTTPURLResponse, http.statusCode < 400 else { return nil }
+            guard let http = response as? HTTPURLResponse, http.statusCode < 400 else {
+                lastStreamError = "取头部失败 HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)"
+                return nil
+            }
 
             var total = 0
             if let cr = http.value(forHTTPHeaderField: "content-range"),
@@ -526,24 +532,38 @@ final class AppStore: ObservableObject {
 
             guard let parsed = await Chain.shared.streamOpenAsync(
                 head: head, fileLen: total, spadeBase64: info.spadeA, sid: vid
-            ) else { return nil }
+            ) else {
+                lastStreamError = "流式索引建立失败（streamOpen 返回空）"
+                return nil
+            }
 
             let session = StreamSession(vid: vid, sourceURL: url, info: parsed)
             sessionCache[vid] = session
             sessionOrder.append(vid)
             trimSessions()
+            lastStreamError = nil
             return session
         } catch {
+            lastStreamError = "请求失败：\(error.localizedDescription)"
             return nil
         }
     }
 
-    /// 只留最近几个，避免几十个解密会话占内存
+    /// 只留最近几个，避免几十个解密会话占内存。
+    /// 首屏正在用的和正在播的不能被销毁，否则滑回去会退回封面。
     private func trimSessions() {
-        while sessionOrder.count > 6 {
-            let old = sessionOrder.removeFirst()
-            sessionCache[old]?.tearDown()
-            sessionCache[old] = nil
+        guard sessionOrder.count > 8 else { return }
+        let protected = Set(feedSessions.values.map { $0.vid })
+        var i = 0
+        while sessionOrder.count > 8 && i < sessionOrder.count {
+            let vid = sessionOrder[i]
+            if protected.contains(vid) || vid == playTarget?.episodeId {
+                i += 1
+                continue
+            }
+            sessionOrder.remove(at: i)
+            sessionCache[vid]?.tearDown()
+            sessionCache[vid] = nil
         }
     }
 
@@ -558,6 +578,8 @@ final class AppStore: ObservableObject {
 
     /// 每条一个流式会话，滑动时直接换 player，不下载整集
     @Published var feedSessions: [String: StreamSession] = [:]
+    /// 最近一次取流失败的原因，直接显示在首屏，免得只能靠猜
+    @Published var lastStreamError: String?
     /// 解密会话池：建好就留着，同一集再进直接命中，不再签名/索引/解密
     private var sessionCache: [String: StreamSession] = [:]
     private var sessionOrder: [String] = []

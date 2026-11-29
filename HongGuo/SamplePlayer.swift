@@ -171,6 +171,15 @@ final class SamplePlayer: ObservableObject {
     @Published var failed: String?
     @Published var isPlaying = false
     @Published var buffered: Double = 0
+    @Published private(set) var rate: Float = 1.0
+
+    /// 每 200ms 回报一次进度，给进度保存和 Now Playing 用
+    var onTick: ((Double, Double) -> Void)?
+    /// 播到结尾回调一次，用于自动连播
+    var onEnd: (() -> Void)?
+
+    /// 已经有可播内容（索引建好了）
+    var ready: Bool { videoTrack != nil }
 
     private var videoTrack: MP4TrackIndex?
     private var audioTrack: MP4TrackIndex?
@@ -184,6 +193,8 @@ final class SamplePlayer: ObservableObject {
     private var pumpTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
     private var generation = 0
+    /// 结尾回调只触发一次
+    private var reachedEnd = false
 
     /// 前瞻窗口：解到「当前位置 + 这个秒数」为止
     private let lookahead: Double = 2.5
@@ -211,7 +222,14 @@ final class SamplePlayer: ObservableObject {
 
     private func tick() {
         let t = synchronizer.currentTime().seconds
-        if t.isFinite, t > 0 { position = t }
+        if t.isFinite, t > 0 {
+            position = t
+            onTick?(t, duration)
+            if duration > 1, t >= duration - 0.15, !reachedEnd {
+                reachedEnd = true
+                onEnd?()
+            }
+        }
         if layer.status == .failed {
             layer.flush()
         }
@@ -230,6 +248,7 @@ final class SamplePlayer: ObservableObject {
 
         failed = nil
         position = startAt
+        reachedEnd = false
         videoNext = 0
         audioNext = 0
         synchronizer.setRate(0, time: .zero)
@@ -296,13 +315,15 @@ final class SamplePlayer: ObservableObject {
     func seek(to seconds: Double) {
         guard let v = videoTrack else { return }
         position = seconds
+        reachedEnd = false
         layer.flush()
         audioRenderer.flush()
         videoNext = previousSync(at: sampleIndex(at: seconds, track: v), track: v)
         if let a = audioTrack {
             audioNext = sampleIndex(at: seconds, track: a)
         }
-        synchronizer.setRate(1.0, time: CMTime(seconds: seconds, preferredTimescale: 600))
+        // 保持当前播放/暂停状态和倍速，不要被 seek 重置回 1x
+        synchronizer.setRate(isPlaying ? rate : 0, time: CMTime(seconds: seconds, preferredTimescale: 600))
     }
 
     func stop() {
@@ -313,6 +334,25 @@ final class SamplePlayer: ObservableObject {
         audioRenderer.flush()
         stopSources()
         isPlaying = false
+    }
+
+    // MARK: - 给播放页用的外壳接口
+
+    func teardown() { stop() }
+
+    func toggle() {
+        if isPlaying { pause() } else { play() }
+    }
+
+    func skip(_ seconds: Double) {
+        seek(to: max(0, min(duration, position + seconds)))
+    }
+
+    func setRate(_ r: Float) {
+        rate = r
+        if isPlaying {
+            synchronizer.setRate(r, time: synchronizer.currentTime())
+        }
     }
 
     private func stopSources() {

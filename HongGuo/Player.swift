@@ -283,7 +283,7 @@ final class PiPBox: NSObject, ObservableObject, AVPictureInPictureControllerDele
 
 struct PlayerScreen: View {
     @ObservedObject var store: AppStore
-    @StateObject private var engine = PlayerEngine()
+    @StateObject private var engine = SamplePlayer()
     @StateObject private var pip = PiPBox()
 
     @Environment(\.dismiss) private var dismiss
@@ -309,10 +309,8 @@ struct PlayerScreen: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            VideoSurface(player: engine.player) { layer in
-                pip.attach(layer)
-            }
-            .ignoresSafeArea()
+            SampleVideoSurface(layer: engine.layer)
+                .ignoresSafeArea()
 
             gestureLayer
 
@@ -588,19 +586,17 @@ struct PlayerScreen: View {
         updateNowPlaying()
         scheduleHide()
 
-        // 流式优先：只取头部就能起播，不必等整集下载
+        // 只走流式：取头部 512KB 就能起播，播到哪取到哪。
+        // 不再有「整集下载」这条退路 —— 那条路要下 6MB 再解密，正是卡顿的来源。
         let vid = target.episodeId
         let startAt = store.resumeSeconds
         Task {
-            if let session = await store.makeStreamSession(vid: vid) {
-                await MainActor.run {
-                    engine.loadStream(session, startAt: startAt, autoplay: true)
-                }
-            } else if let file = await store.fallbackFile(vid: vid) {
-                // 流式真的建不起来，才退回整集下载
-                await MainActor.run {
-                    engine.load(url: file, startAt: startAt, autoplay: true)
-                }
+            guard let session = await store.makeStreamSession(vid: vid) else {
+                await MainActor.run { engine.failed = "取流失败，请重试" }
+                return
+            }
+            await MainActor.run {
+                engine.load(session: session, startAt: startAt)
             }
         }
     }

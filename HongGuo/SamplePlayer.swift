@@ -296,6 +296,7 @@ final class SamplePlayer: ObservableObject {
     private var recoverCount = 0
     /// 崩溃路标：首帧入队后把进度写成「已开始播放」
     private var firstEnqueued = false
+    private var audioFirstMarked = false
     /// 进后台前是否正在播：回前台据此决定要不要自动继续
     private var wasPlayingBeforeBackground = false
     /// 上一次尝试自愈的时间，用来节流
@@ -459,6 +460,7 @@ final class SamplePlayer: ObservableObject {
         reachedEnd = false
         recoverCount = 0
         firstEnqueued = false
+        audioFirstMarked = false
         // 时长必须清零：解析成功前它还是上一集的值，
         // 留着的话 tick 会拿旧的 duration 去比新的 position，误判成播完
         duration = 0
@@ -828,6 +830,7 @@ final class SamplePlayer: ObservableObject {
            videoNext > videoStartIndex,
            !audioAttached || audioNext > audioStartIndex {
             timelineStarted = true
+            DebugTrace.mark("playing: 时间轴启动 rate=\(rate)")
             synchronizer.setRate(rate, time: synchronizer.currentTime())
         }
 
@@ -852,7 +855,23 @@ final class SamplePlayer: ObservableObject {
             dts: track.dts[index], timescale: track.timescale,
             isSync: track.isSync[index]
         ) else { return }
-        if layer.status == .failed { layer.flush() }
+        // failed 状态下 enqueue 会抛 Objective-C 异常，Swift 没法 catch ——
+        // 就是「首帧已入队之后立刻闪退」。flush 清不掉 failed，必须在入队前拦。
+        if layer.status == .failed {
+            let now = Date()
+            if now.timeIntervalSince(lastRecoverAt) > 0.4 {
+                lastRecoverAt = now
+                recoverCount += 1
+                if recoverCount > 8 {
+                    if failed == nil {
+                        failed = "解码器重置（\(layer.error?.localizedDescription ?? "未知")）"
+                    }
+                } else {
+                    recoverDecoder()
+                }
+            }
+            return
+        }
         layer.enqueue(sample)
 
         // 又能正常收帧了：把自愈计数和解码器类错误提示一起清掉，
@@ -874,7 +893,18 @@ final class SamplePlayer: ObservableObject {
             dts: track.dts[index], timescale: track.timescale,
             isSync: true
         ) else { return }
-        if audioRenderer.status == .failed { audioRenderer.flush() }
+        if !audioFirstMarked {
+            audioFirstMarked = true
+            DebugTrace.mark("playing: 首音频帧入队")
+        }
+        // 同上：failed 之后 enqueue 会抛异常直接崩。
+        // 音频救不回来就退回纯视频，画面不能跟着一起没
+        if audioRenderer.status == .failed {
+            audioNote = "音频解码失败，已退回无声（\(audioRenderer.error?.localizedDescription ?? "未知")）"
+            DebugTrace.mark("audio: 解码失败已摘除")
+            detachAudio()
+            return
+        }
         audioRenderer.enqueue(sample)
     }
 

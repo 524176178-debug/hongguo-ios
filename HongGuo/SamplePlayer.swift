@@ -471,7 +471,7 @@ final class SamplePlayer: ObservableObject {
     }
 
     /// 索引解析完成后的装配，回到主线程执行
-    private func apply(index parsed: MP4Index?, session: StreamSession, startAt: Double, gen: Int) {
+    private func apply(index parsed: MP4Index?, session: StreamSession, var startAt: Double, gen: Int) {
         // 无论成败都要解除 loading：否则这条卡片会永远停在「准备中」，
         // 后面再有 activate() 也不会重试
         defer { isLoading = false }
@@ -488,6 +488,16 @@ final class SamplePlayer: ObservableObject {
         duration = Double(v.dts.last ?? 0) / Double(v.timescale)
         if let a = index.audio, (a.dts.last ?? 0) > 0 {
             duration = max(duration, Double(a.dts.last ?? 0) / Double(a.timescale))
+        }
+
+        // 恢复观看的位置必须钳进本集时长内：上次退出时保存的 position
+        // 可能正好是结尾（position >= duration），直接用会让 videoNext
+        // 落在最后一帧、tick 立刻判播完去连播，行为像闪退一样难看。
+        // 记录本身也允许脏数据（手工改过的 UserDefaults、旧版本残留）。
+        if duration > 1 {
+            startAt = min(max(startAt, 0), duration - 0.5)
+        } else if startAt < 0 {
+            startAt = 0
         }
 
         videoDesc = v.makeFormatDescription()
@@ -594,8 +604,19 @@ final class SamplePlayer: ObservableObject {
     func pause() {
         guard isPlaying else { return }
         isPlaying = false
-        // 停时间轴而不是 flush：画面停在当前帧，继续时不用重新解码
+        // 视频可以停在当前帧、不必 flush，音频不行：
+        // AVSampleBufferAudioRenderer 已经把数据交给音频硬件，setRate(0) 之后
+        // 队列里积压的那几十帧照样放完。于是「按了暂停还在响、而且比画面慢半拍」，
+        // 和另一个播放器的声音叠起来就是两条声。
         synchronizer.setRate(0, time: synchronizer.currentTime())
+        if audioAttached {
+            audioRenderer.flush()
+            if let a = audioTrack {
+                let at = synchronizer.currentTime().seconds
+                audioNext = previousSync(at: sampleIndex(at: at, track: a), track: a)
+                audioStartIndex = audioNext
+            }
+        }
     }
 
     func seek(to seconds: Double) {
@@ -810,9 +831,14 @@ final class SamplePlayer: ObservableObject {
     }
 
     /// 一段明文（AVCC，带 4 字节长度前缀）打包成 CMSampleBuffer
+    /// sampleCount 对视频恒为 1（一个编码帧就是一个 sample）；
+    /// 对压缩音频必须传这一帧解出的 PCM 样本数（AAC 是 1024），
+    /// 传 1 会让 AVSampleBufferAudioRenderer 与 ASBD 的 mFramesPerPacket 对不上，
+    /// 直接进入 .failed —— 就是那句 "The operation could not be completed"。
     private func makeSample(
         _ data: Data, desc: CMFormatDescription,
-        pts: Int64, duration: Int64, dts: Int64, timescale: Int32, isSync: Bool
+        pts: Int64, duration: Int64, dts: Int64, timescale: Int32, isSync: Bool,
+        sampleCount: CMItemCount = 1
     ) -> CMSampleBuffer? {
         guard !data.isEmpty else { return nil }
         var block: CMBlockBuffer?
@@ -848,7 +874,7 @@ final class SamplePlayer: ObservableObject {
             allocator: kCFAllocatorDefault,
             dataBuffer: block,
             formatDescription: desc,
-            sampleCount: 1,
+            sampleCount: sampleCount,
             sampleTimingEntryCount: 1,
             sampleTimingArray: &timing,
             sampleSizeEntryCount: 1,

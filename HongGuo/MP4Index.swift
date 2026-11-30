@@ -401,6 +401,31 @@ struct MP4Index {
         } else {
             track.isSync = Array(repeating: true, count: track.count)
         }
+
+        // ---- 统一截断：五个数组必须等长 ----
+        // offsets 来自 stco+stsc，dts/durations/pts 来自 stts，isSync 来自 stss，
+        // 各盒子展开后的条目数不一定相等（头部截断、畸形表都会造成偏差）。
+        // 而 pumpOnce 按 offsets.count 循环、按 pts/dts 下标取值 ——
+        // 一旦 pts 比 offsets 短，恢复观看时 videoNext 直接落在后段就数组越界，
+        // Swift 越界是终止进程，try/catch 都拦不住 —— 这就是「继续观看闪退」。
+        let unified = min(track.count, track.dts.count, track.durations.count, track.pts.count)
+        if unified < track.count {
+            track.offsets = Array(track.offsets[0..<unified])
+            track.sizes = Array(track.sizes[0..<unified])
+        }
+        if unified < track.dts.count { track.dts = Array(track.dts[0..<unified]) }
+        if unified < track.durations.count { track.durations = Array(track.durations[0..<unified]) }
+        if unified < track.pts.count { track.pts = Array(track.pts[0..<unified]) }
+        if unified < track.isSync.count { track.isSync = Array(track.isSync[0..<unified]) }
+        // sizes 可能本来就比 offsets 短（stsz 少条目），同样截齐
+        let finalCount = min(track.offsets.count, track.sizes.count)
+        if finalCount < track.offsets.count {
+            track.offsets = Array(track.offsets[0..<finalCount])
+            if finalCount < track.dts.count { track.dts = Array(track.dts[0..<finalCount]) }
+            if finalCount < track.durations.count { track.durations = Array(track.durations[0..<finalCount]) }
+            if finalCount < track.pts.count { track.pts = Array(track.pts[0..<finalCount]) }
+            if finalCount < track.isSync.count { track.isSync = Array(track.isSync[0..<finalCount]) }
+        }
     }
 
     // MARK: - stsd

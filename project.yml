@@ -24,8 +24,8 @@ targets:
       properties:
         CFBundleDisplayName: 红果短剧
         CFBundleName: HongGuo
-        CFBundleShortVersionString: "0.6.21"
-        CFBundleVersion: "31"
+        CFBundleShortVersionString: "0.6.22"
+        CFBundleVersion: "32"
         # 后台音频 + 画中画都靠这一条
         UIBackgroundModes:
           - audio

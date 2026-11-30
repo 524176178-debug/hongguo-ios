@@ -471,7 +471,10 @@ final class SamplePlayer: ObservableObject {
     }
 
     /// 索引解析完成后的装配，回到主线程执行
-    private func apply(index parsed: MP4Index?, session: StreamSession, var startAt: Double, gen: Int) {
+    private func apply(index parsed: MP4Index?, session: StreamSession, startAt rawStart: Double, gen: Int) {
+        // Swift 早就不允许参数位置的 var（编译器会把它当参数标签），
+        // 恢复位置用局部变量承接
+        var startAt = rawStart
         // 无论成败都要解除 loading：否则这条卡片会永远停在「准备中」，
         // 后面再有 activate() 也不会重试
         defer { isLoading = false }

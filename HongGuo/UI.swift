@@ -5,6 +5,8 @@ import AVKit
 
 struct RootView: View {
     @StateObject private var store = AppStore()
+    /// 上次退出（多半是闪退）停在哪个节点
+    @State private var crashStage: String?
 
     var body: some View {
         TabView {
@@ -20,6 +22,33 @@ struct RootView: View {
         .tint(.red)
         .fullScreenCover(item: $store.playTarget) { _ in
             PlayerScreen(store: store)
+        }
+        .overlay(alignment: .top) {
+            if let stage = crashStage {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.footnote).foregroundStyle(.white)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("上次播放中途退出了").font(.caption.weight(.semibold))
+                        Text(stage).font(.caption2).lineLimit(3)
+                    }
+                    .foregroundStyle(.white)
+                    Spacer(minLength: 0)
+                    Button("知道了") {
+                        DebugTrace.clear()
+                        crashStage = nil
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                }
+                .padding(10)
+                .background(Color.red.opacity(0.92), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+            }
+        }
+        .onAppear {
+            if let stage = DebugTrace.last() { crashStage = stage }
         }
     }
 }

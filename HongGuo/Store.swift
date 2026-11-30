@@ -327,8 +327,10 @@ final class AppStore: ObservableObject {
     /// 从历史记录继续
     func resume(_ entry: HistoryEntry) async {
         message = nil
+        DebugTrace.mark("resume: 第\(entry.episodeIndex + 1)集 pos=\(Int(entry.position))")
         do {
             let eps = try await Upstream.shared.episodes(seriesId: entry.dramaId)
+            DebugTrace.mark("resume: episodes 到手")
             guard let ep = eps.first(where: { $0.index == entry.episodeIndex }) ?? eps.first else {
                 throw HGError("这部剧已经没有可播的集了")
             }
@@ -361,6 +363,7 @@ final class AppStore: ObservableObject {
             quality: quality,
             definition: ""
         )
+        DebugTrace.mark("startPlayback: playTarget 已设置")
         prefetchNext(after: episode, delay: 0)
     }
 

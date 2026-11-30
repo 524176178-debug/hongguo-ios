@@ -346,6 +346,9 @@ struct PlayerScreen: View {
             scheduleHide()
         }
         .onDisappear {
+            // 正常退出：清掉崩溃路标。如果是闪退而不是从这里退出，
+            // 路标会留着，下次启动首页就能看到
+            DebugTrace.clear()
             saveProgress()
             engine.teardown()
             clearRemoteCommands()
@@ -629,11 +632,14 @@ struct PlayerScreen: View {
         // 不再有「整集下载」这条退路 —— 那条路要下 6MB 再解密，正是卡顿的来源。
         let vid = target.episodeId
         let startAt = store.resumeSeconds
+        DebugTrace.mark("attachCurrent: 建会话 vid=\(vid)")
         Task {
             guard let session = await store.makeStreamSession(vid: vid) else {
                 await MainActor.run { engine.failed = "取流失败，请重试" }
+                DebugTrace.mark("attachCurrent: 建会话失败")
                 return
             }
+            DebugTrace.mark("attachCurrent: 会话就绪")
             await MainActor.run {
                 engine.load(session: session, startAt: startAt)
             }

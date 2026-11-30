@@ -6,6 +6,21 @@ import CoreMedia
 import VideoToolbox
 import UIKit
 
+/// 崩溃路标：续播闪退一直没抓到现场，干脆在关键节点把进度写进 UserDefaults。
+/// 闪退后重启 App，首页会显示上次停在哪一步，照着这个就能定位到具体函数。
+enum DebugTrace {
+    private static let key = "hgDebugStage"
+    static func mark(_ stage: String) {
+        UserDefaults.standard.set(stage, forKey: key)
+    }
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+    static func last() -> String? {
+        UserDefaults.standard.string(forKey: key)
+    }
+}
+
 /// 按采样取密文、在 Swift 里解密、缓存明文。
 ///
 /// 关键点是「批量」：一次 Range 请求覆盖一大段连续采样，
@@ -279,6 +294,8 @@ final class SamplePlayer: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     /// 解码器连续自愈次数：成功出帧就归零，超过阈值才认定真的坏了
     private var recoverCount = 0
+    /// 崩溃路标：首帧入队后把进度写成「已开始播放」
+    private var firstEnqueued = false
     /// 进后台前是否正在播：回前台据此决定要不要自动继续
     private var wasPlayingBeforeBackground = false
     /// 上一次尝试自愈的时间，用来节流
@@ -441,6 +458,7 @@ final class SamplePlayer: ObservableObject {
         lastPts = startAt
         reachedEnd = false
         recoverCount = 0
+        firstEnqueued = false
         // 时长必须清零：解析成功前它还是上一集的值，
         // 留着的话 tick 会拿旧的 duration 去比新的 position，误判成播完
         duration = 0
@@ -451,11 +469,14 @@ final class SamplePlayer: ObservableObject {
         rebuildLayer()
         audioRenderer.flush()
 
+        DebugTrace.mark("engine.load: startAt=\(Int(startAt.isFinite ? startAt : 0))")
         // 索引必须放后台解析。头部按阶梯最多会取到 2MB，
         // 在主线程 parse 会把整个界面卡住 —— 表现就是点了返回却没反应、
         // 或者界面「后台在加载数据」那种僵死感。
         let head = session.info.plainHead
-        let target = startAt
+        // startAt 可能是脏数据：CMTime(seconds: NaN) 不崩，
+        // 但后面 Int64(NaN * timescale) 直接 trap，防线在这里撤掉
+        let target = startAt.isFinite ? startAt : 0
         Task.detached(priority: .userInitiated) { [weak self] in
             let parsed = try? MP4Index.parse(head)
             // 走一个 @MainActor 方法回主线程，而不是嵌套闭包里解包 self：
@@ -480,10 +501,13 @@ final class SamplePlayer: ObservableObject {
         defer { isLoading = false }
         guard let index = parsed else {
             failed = "mp4 索引解析失败"
+            DebugTrace.mark("apply: 索引解析失败")
             return
         }
+        DebugTrace.mark("apply: 索引解析完成")
         guard var v = index.video else {
             failed = "没有视频轨"
+            DebugTrace.mark("apply: 没有视频轨")
             return
         }
         videoTrack = v
@@ -493,6 +517,7 @@ final class SamplePlayer: ObservableObject {
             duration = max(duration, Double(a.dts.last ?? 0) / Double(a.timescale))
         }
 
+        DebugTrace.mark("apply: duration 计算完成")
         // 恢复观看的位置必须钳进本集时长内：上次退出时保存的 position
         // 可能正好是结尾（position >= duration），直接用会让 videoNext
         // 落在最后一帧、tick 立刻判播完去连播，行为像闪退一样难看。
@@ -503,6 +528,7 @@ final class SamplePlayer: ObservableObject {
             startAt = 0
         }
 
+        DebugTrace.mark("apply: 视频格式描述前")
         videoDesc = v.makeFormatDescription()
         guard videoDesc != nil else {
             failed = "视频参数集解析失败"
@@ -574,11 +600,13 @@ final class SamplePlayer: ObservableObject {
         // setActive(true) 的效果会失效，不重新激活就是「有画面、一点声都没有」。
         try? AVAudioSession.sharedInstance().setActive(true)
 
+        DebugTrace.mark("apply: 装配完成，准备起步")
         // 时间轴先停在起始位置：等音视频都喂进至少一帧再走。
         // 一开始就 setRate(1) 的话，synchronizer 会等没数据的 renderer，
         // 画面就一直停着 —— 那几秒在用户眼里就是黑屏。
         synchronizer.setRate(0, time: CMTime(seconds: startAt, preferredTimescale: 600))
         isPlaying = true
+        DebugTrace.mark("apply: 泵已启动")
         startPump(gen: gen, startAt: startAt)
     }
 
@@ -615,7 +643,9 @@ final class SamplePlayer: ObservableObject {
         if audioAttached {
             audioRenderer.flush()
             if let a = audioTrack {
-                let at = synchronizer.currentTime().seconds
+                // 时间轴可能还是 invalid（NaN），拿 position 兜底
+                let raw = synchronizer.currentTime().seconds
+                let at = (raw.isFinite && raw >= 0) ? raw : position
                 audioNext = previousSync(at: sampleIndex(at: at, track: a), track: a)
                 audioStartIndex = audioNext
             }
@@ -624,7 +654,8 @@ final class SamplePlayer: ObservableObject {
 
     func seek(to seconds: Double) {
         guard let v = videoTrack else { return }
-        let upper = duration > 0 ? duration : seconds
+        guard seconds.isFinite else { return }
+        let upper = duration.isFinite && duration > 0 ? duration : seconds
         let s = max(0, min(upper, seconds))
         position = s
         lastPts = s
@@ -678,8 +709,18 @@ final class SamplePlayer: ObservableObject {
     // MARK: - 索引换算
 
     private func sampleIndex(at seconds: Double, track: MP4TrackIndex) -> Int {
-        let target = Int64(seconds * Double(track.timescale))
-        var lo = 0, hi = track.dts.count - 1
+        // 这里是全流程唯一的时间→下标换算口，必须挡住脏时间。
+        // synchronizer.currentTime() 在时间轴还没设好时返回 CMTime.invalid，
+        // .seconds 就是 NaN；Int64(NaN) 是 Swift 运行时 trap —— 进程直接没，
+        // 没有任何 catch 能接住。续播闪退就是这条路上炸的。
+        guard track.dts.count > 0, seconds.isFinite else { return 0 }
+        let scaled = seconds * Double(track.timescale)
+        guard scaled.isFinite, scaled > 0 else { return 0 }
+        // 超大值同样不能直接转：Int64(1e30) 一样 trap
+        let last = track.dts.count - 1
+        guard scaled < 9.0e18, scaled <= Double(track.dts[last]) else { return last }
+        let target = Int64(scaled)
+        var lo = 0, hi = last
         while lo < hi {
             let mid = (lo + hi) / 2
             if track.dts[mid] < target { lo = mid + 1 } else { hi = mid }
@@ -794,6 +835,10 @@ final class SamplePlayer: ObservableObject {
     }
 
     private func enqueueVideo(_ plain: Data, index: Int, desc: CMFormatDescription, track: MP4TrackIndex) {
+        if !firstEnqueued {
+            firstEnqueued = true
+            DebugTrace.mark("playing: 首帧已入队")
+        }
         // 索引数组可能不等长：stts/stsz/stco/stss 各自解析，任何一个短了都会
         // 让 track.pts[index] 越界 —— Swift 数组越界是直接崩溃，没法 catch。
         // 分类页进去选某一集闪退，就是这么来的。

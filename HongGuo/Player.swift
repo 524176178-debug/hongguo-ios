@@ -303,7 +303,10 @@ struct PlayerScreen: View {
     @State private var hudText: String?
     @State private var hudIcon: String?
 
-    private enum DragMode { case none, seek, brightness, volume, episode }
+    private enum DragMode { case none, seek, volume, episode }
+    /// 按住左边触发的 2 倍速
+    @State private var holding2x = false
+    @State private var holdPrevRate: Float = 1
 
     private var target: PlayTarget? { store.playTarget }
 
@@ -315,6 +318,8 @@ struct PlayerScreen: View {
                 .ignoresSafeArea()
 
             gestureLayer
+
+            speedHoldLayer
 
             if let text = hudText {
                 hud(text)
@@ -377,6 +382,35 @@ struct PlayerScreen: View {
 
     // MARK: 手势层
 
+    /// 左侧按住 = 2 倍速，松开回原速。
+    /// 单独一层盖在手势层上面：左边的触摸在这里就被吃掉，
+    /// 不会再落到下面的拖动/点按手势上。
+    private var speedHoldLayer: some View {
+        GeometryReader { geo in
+            Color.clear
+                .frame(width: geo.size.width * 0.3)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            guard !holding2x, engine.isPlaying else { return }
+                            holding2x = true
+                            holdPrevRate = engine.rate
+                            engine.setRate(2)
+                            hudIcon = "forward.fill"
+                            hudText = "2 倍速"
+                        }
+                        .onEnded { _ in
+                            guard holding2x else { return }
+                            holding2x = false
+                            engine.setRate(holdPrevRate)
+                            hudText = nil
+                            hudIcon = nil
+                        }
+                )
+        }
+    }
+
     private var gestureLayer: some View {
         GeometryReader { geo in
             Color.clear
@@ -390,10 +424,9 @@ struct PlayerScreen: View {
 
                             if dragMode == .none {
                                 let x = value.startLocation.x
-                                if x < edge {
-                                    dragMode = .brightness
-                                    dragStartValue = Double(UIScreen.main.brightness)
-                                } else if x > width - edge {
+                                // 左边 30% 是按住 2 倍速区，单独一层盖在上面接管，
+                                // 这里不再处理左边：右边调音量，中间滑动切集/拖进度
+                                if x > width - edge {
                                     dragMode = .volume
                                     dragStartValue = Double(AVAudioSession.sharedInstance().outputVolume)
                                 } else {
@@ -414,11 +447,6 @@ struct PlayerScreen: View {
                             let dx = Double(value.translation.width)
 
                             switch dragMode {
-                            case .brightness:
-                                let v = max(0, min(1, dragStartValue - dy / height))
-                                UIScreen.main.brightness = CGFloat(v)
-                                hudText = "亮度 \(Int(v * 100))%"
-                                hudIcon = "sun.max.fill"
                             case .volume:
                                 let v = max(0, min(1, dragStartValue - dy / height))
                                 setSystemVolume(Float(v))
